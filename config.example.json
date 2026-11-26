@@ -1,0 +1,18 @@
+{
+  "token": "VOTRE_TOKEN_BOT_DISCORD",
+  "clientId": "VOTRE_CLIENT_ID_DISCORD",
+  "ownerId": "VOTRE_ID_UTILISATEUR_DISCORD",
+  "allowedUserIds": [
+    "VOTRE_ID_UTILISATEUR_DISCORD"
+  ],
+  "restrictToAllowedUsers": true,
+  "checkIntervalMinutes": 10,
+  "defaultPostalCode": "",
+  "notifyOnStartup": false,
+  "logLevel": "INFO",
+  "apis": {
+    "laposteApiKey": "",
+    "dhlApiKey": "",
+    "track17ApiKey": ""
+  }
+}

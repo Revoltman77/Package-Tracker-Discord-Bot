@@ -1,0 +1,16 @@
+node_modules/
+.env
+.env.*
+!.env.example
+config.json
+config.local.json
+data/
+logs/
+assets/generated/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.log
+.DS_Store
+Thumbs.db

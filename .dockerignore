@@ -1,0 +1,14 @@
+node_modules/
+.git/
+.gitignore
+.env
+config.local.json
+data/
+logs/
+assets/generated/
+tests/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
