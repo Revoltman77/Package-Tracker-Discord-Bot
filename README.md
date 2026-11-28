@@ -18,13 +18,15 @@
 ## ✨ Fonctionnalités
 
 - **Détection automatique en MP direct** — Colle un numéro de suivi (`XY123456789FR`), un numéro avec un nom (`6A12345678901 Clavier mécanique`), un lien de suivi, ou plusieurs numéros à la fois (1 par ligne).
-- **Notifications temps réel à chaque changement** — Vérification périodique automatique (toutes les 10 min par défaut) qui détecte :
+- **Notifications temps réel à chaque changement** — Planificateur adaptatif (toutes les 10 min en transit, **accéléré toutes les 4 min le jour de livraison**) qui détecte :
   - chaque nouvelle étape / scan
-  - les changements de statut et avancées de progression
-  - l'apparition ou la modification de la date de livraison estimée
+  - les changements de statut, avancées de progression et l'entrée en tournée livreur
+  - l'apparition ou la modification de la date de livraison estimée / relivraison / créneau
   - l'attribution ou le changement de point relais
   - les alertes / incidents (embed rouge)
   - la livraison finale (embed vert + archivage automatique)
+  - édition sur place optionnelle du message MP (`EDIT_LIVE_MESSAGE=true`) pour les mises à jour intermédiaires
+- **Suivi jour J enrichi Chronopost** — Dès qu'un colis Chronopost passe *En cours de livraison*, la carte PNG affiche un encart dédié (mode de livraison, Chrono Pass sécurisé, créneau si annoncé) et un bouton **`📍 Localiser le camion`** ouvre directement la carte live Chronopost en 1 clic.
 - **Cartes visuelles PNG dark-mode** — Générées côté serveur (`sharp` + SVG) dans le thème sombre de Discord avec barre de progression, chronologie complète, lieux, commentaires et encarts *Livré le* / *Point de retrait*.
 - **Correction manuelle du transporteur** — Si l'auto-détection se trompe (ou pour forcer un transporteur précis), un bouton **`🚚 Transporteur`** sous chaque colis permet de changer de transporteur en 1 clic et de verrouiller ce choix.
 - **Support Colis Privé sans clé API** — Gestion du code postal par défaut (`cp 75001`) ou à la volée (`Q12345678901 75001 Mon colis`).
@@ -40,7 +42,7 @@
 
 | Transporteur | Détection auto | Détails récupérés |
 | :--- | :---: | :--- |
-| **Chronopost** | ✅ | Agences exactes, codes postaux, commentaires, adresse complète du point relais, colis groupés (WS officiel + SSU) |
+| **Chronopost** | ✅ | Agences exactes, codes postaux, commentaires, instructions & date de relivraison, mode (Chrono Pass…), point relais, colis groupés + bouton `📍 Localiser le camion` le jour J (WS officiel + SSU) |
 | **Colissimo** | ✅ | Étapes complètes, barre de progression officielle, livraison estimée, colis en attente de prise en charge |
 | **La Poste** *(Lettre suivie, Courrier, International)* | ✅ | Suivi unifié La Poste + gestion des envois pas encore scannés |
 | **Colis Privé** | ✅ | Suivi officiel gratuit via code postal (`cp 75001`) |
@@ -91,7 +93,7 @@ Raccourcis texte disponibles en MP :
 - `✏️ Renommer` — Ouvre une fenêtre pour nommer / renommer le colis
 - `🚚 Transporteur` — Ouvre un menu pour changer et verrouiller le transporteur
 - `📮 Code postal` — Modifie le code postal associé (affiché pour Colis Privé)
-- `🔗 Suivi en ligne` — Ouvre la page officielle du transporteur
+- `🔗 Suivi en ligne` / `📍 Localiser le camion` — Ouvre la page officielle du transporteur (et directement la carte du camion Chronopost le jour de la livraison)
 - `🗑️ Arrêter` — Archive le colis et stoppe les notifications
 
 ### Commandes slash (`/suivi`)
@@ -179,6 +181,8 @@ Toutes les options de `config.json` peuvent être configurées via variables d'e
 | `ALLOWED_USER_IDS` | ❌ | `""` | Liste d'IDs Discord supplémentaires séparés par des virgules |
 | `RESTRICT_TO_ALLOWED_USERS` | ❌ | `true` | Mettre `false` pour autoriser n'importe quel utilisateur |
 | `CHECK_INTERVAL_MINUTES` | ❌ | `10` | Fréquence de vérification des colis en minutes (min. `2`) |
+| `DELIVERY_CHECK_INTERVAL_MINUTES` | ❌ | `4` | Fréquence accélérée le jour J quand le colis est *En cours de livraison* (min. `2`) |
+| `EDIT_LIVE_MESSAGE` | ❌ | `false` | Mettre `true` pour éditer le dernier message MP sur place lors des mises à jour intermédiaires (les alertes clés envoient toujours un nouveau MP) |
 | `DEFAULT_POSTAL_CODE` | ❌ | `""` | Code postal par défaut pour Colis Privé (modifiable aussi en MP via `cp`) |
 | `NOTIFY_ON_STARTUP` | ❌ | `false` | Envoyer un MP au propriétaire à chaque démarrage du bot |
 | `LOG_LEVEL` | ❌ | `INFO` | Niveau de logs : `DEBUG`, `INFO`, `WARN`, `ERROR` |

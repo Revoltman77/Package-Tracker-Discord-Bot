@@ -11,6 +11,7 @@ import {
   getArchivedPackagesByUser,
   getUserDefaultPostalCode,
   renamePackage,
+  savePackageLiveMessage,
   setUserDefaultPostalCode,
 } from "../database.js";
 import { detectAndTrack } from "../trackers/index.js";
@@ -201,7 +202,10 @@ export async function execute(interaction) {
         changes: result.changes || null,
         cardBuffer: result.cardBuffer,
       });
-      await interaction.editReply(payload);
+      const sent = await interaction.editReply(payload);
+      if (sent?.id && sent?.channelId && result.pkg?.id) {
+        savePackageLiveMessage(result.pkg.id, sent.channelId, sent.id);
+      }
       return;
     }
 
@@ -225,7 +229,10 @@ export async function execute(interaction) {
       });
       payload.content = `✅ Transporteur de **${res.pkg.name || res.pkg.tracking_id}** (\`#${res.pkg.id}\`) modifié en **${meta.emoji} ${meta.name}** :`;
 
-      await interaction.editReply(payload);
+      const sent = await interaction.editReply(payload);
+      if (sent?.id && sent?.channelId && res.pkg?.id) {
+        savePackageLiveMessage(res.pkg.id, sent.channelId, sent.id);
+      }
       updateBotPresence(interaction.client);
       return;
     }

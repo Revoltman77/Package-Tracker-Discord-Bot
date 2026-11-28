@@ -1,14 +1,47 @@
 import { ActivityType } from "discord.js";
 import { config, getCarrierMeta } from "../config.js";
-import { countAllActivePackages, getAllActivePackages, getPackageById } from "../database.js";
+import {
+  countAllActivePackages,
+  getAllActivePackages,
+  getPackageById,
+  savePackageLiveMessage,
+} from "../database.js";
 import { buildCardSafe, refreshPackage } from "./packageService.js";
 import { buildPackageMessage } from "./messageBuilder.js";
 import { logger } from "../utils/logger.js";
 
 const IN_FLIGHT_PACKAGES = new Set();
+const TICK_INTERVAL_MS = 60_000;
+const DUE_TOLERANCE_MS = 15_000;
 let cycleRunning = false;
 let intervalHandle = null;
 let initialTimeoutHandle = null;
+
+/**
+ * Retourne l'intervalle de vérification (en minutes) adapté au statut courant du colis :
+ * accéléré le jour de livraison (out_for_delivery), normal le reste du temps.
+ */
+export function getPackageCheckIntervalMinutes(pkg, cfg = config) {
+  if (pkg?.last_category === "out_for_delivery") {
+    return Math.max(2, Number(cfg.deliveryCheckIntervalMinutes || 4));
+  }
+  return Math.max(2, Number(cfg.checkIntervalMinutes || 10));
+}
+
+/**
+ * Détermine si un colis doit être interrogé maintenant en fonction de sa dernière vérification.
+ */
+export function isPackageDueForCheck(pkg, nowMs = Date.now(), cfg = config) {
+  if (!pkg?.last_check) return true;
+  const raw = String(pkg.last_check).trim();
+  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
+  const normalized = /[zZ]|[+-]\d{2}:\d{2}$/.test(iso) ? iso : `${iso}Z`;
+  const lastCheckMs = new Date(normalized).getTime();
+  if (Number.isNaN(lastCheckMs)) return true;
+
+  const intervalMs = getPackageCheckIntervalMinutes(pkg, cfg) * 60_000;
+  return nowMs - lastCheckMs >= intervalMs - DUE_TOLERANCE_MS;
+}
 
 /**
  * Met à jour le statut d'activité Discord du bot avec le nombre de colis suivis.
@@ -28,13 +61,12 @@ export function updateBotPresence(client) {
 }
 
 /**
- * Envoie une notification MP propre à l'utilisateur directement via son userId (sans dépendre d'un dm_channel_id).
+ * Envoie (ou édite sur place si EDIT_LIVE_MESSAGE=true sur changement mineur) la notification MP.
+ * Les événements critiques (en cours de livraison, point relais, incident, livré) envoient toujours
+ * un nouveau MP afin de déclencher une notification push Discord.
  */
 export async function notifyUserUpdate(client, pkg, trackingData, changes) {
   try {
-    const user = await client.users.fetch(pkg.user_id);
-    if (!user) return false;
-
     const cardBuffer = await buildCardSafe(trackingData, pkg.name);
     const payload = buildPackageMessage(pkg, trackingData, {
       mode: "update",
@@ -42,7 +74,45 @@ export async function notifyUserUpdate(client, pkg, trackingData, changes) {
       cardBuffer,
     });
 
-    await user.send(payload);
+    const isCriticalAlert = Boolean(
+      changes?.justDelivered ||
+        changes?.enteredException ||
+        changes?.enteredOutForDelivery ||
+        trackingData?.category === "pickup_ready"
+    );
+
+    if (config.editLiveMessage && !isCriticalAlert && pkg.live_channel_id && pkg.live_message_id) {
+      try {
+        const channel = await client.channels.fetch(pkg.live_channel_id);
+        if (channel?.isTextBased?.()) {
+          const existingMsg = await channel.messages.fetch(pkg.live_message_id);
+          if (existingMsg?.editable) {
+            await existingMsg.edit({
+              content: payload.content ?? null,
+              embeds: payload.embeds,
+              files: payload.files,
+              components: payload.components,
+            });
+            logger.info(
+              "NOTIFY",
+              `Message live édité pour #${pkg.id} (${pkg.tracking_id}) — ${changes.summaryLines.length} changement(s)`
+            );
+            return true;
+          }
+        }
+      } catch (editErr) {
+        logger.debug("NOTIFY", `Impossible d'éditer le message live #${pkg.id}, envoi d'un nouveau MP (${editErr.message})`);
+      }
+    }
+
+    const user = await client.users.fetch(pkg.user_id);
+    if (!user) return false;
+
+    const sent = await user.send(payload);
+    if (sent?.id && sent?.channelId) {
+      savePackageLiveMessage(pkg.id, sent.channelId, sent.id);
+    }
+
     logger.info(
       "NOTIFY",
       `MP envoyé à ${pkg.user_id} pour #${pkg.id} (${pkg.tracking_id}) — ${changes.summaryLines.length} changement(s)`
@@ -107,9 +177,9 @@ export async function checkSinglePackageAndNotify(client, pkg, { notify = true }
 }
 
 /**
- * Lance un cycle complet de vérification de tous les colis actifs.
+ * Lance un cycle de vérification des colis actifs arrivés à échéance (ou de tous si forceAll=true).
  */
-export async function runCheckCycle(client) {
+export async function runCheckCycle(client, { forceAll = false } = {}) {
   if (cycleRunning) {
     logger.debug("SCHEDULER", "Un cycle est déjà en cours, cycle ignoré.");
     return;
@@ -125,9 +195,22 @@ export async function runCheckCycle(client) {
       return;
     }
 
-    logger.info("SCHEDULER", `Vérification de ${packages.length} colis actif(s)...`);
+    const nowMs = Date.now();
+    const duePackages = forceAll
+      ? packages
+      : packages.filter((pkg) => isPackageDueForCheck(pkg, nowMs));
 
-    for (const pkg of packages) {
+    if (duePackages.length === 0) {
+      return;
+    }
+
+    const fastCount = duePackages.filter((p) => p.last_category === "out_for_delivery").length;
+    logger.info(
+      "SCHEDULER",
+      `Vérification de ${duePackages.length}/${packages.length} colis actif(s)${fastCount > 0 ? ` (dont ${fastCount} en cours de livraison)` : ""}...`
+    );
+
+    for (const pkg of duePackages) {
       await checkSinglePackageAndNotify(client, pkg, { notify: true });
       // Petite pause entre chaque colis pour rester courtois envers les APIs
       await new Promise((r) => setTimeout(r, 2000));
@@ -141,12 +224,14 @@ export async function runCheckCycle(client) {
 
 export function startScheduler(client) {
   stopScheduler();
-  const intervalMs = config.checkIntervalMinutes * 60 * 1000;
-  logger.info("SCHEDULER", `Planificateur démarré (intervalle : ${config.checkIntervalMinutes} min)`);
+  logger.info(
+    "SCHEDULER",
+    `Planificateur démarré (normal : ${config.checkIntervalMinutes} min · jour de livraison : ${config.deliveryCheckIntervalMinutes} min${config.editLiveMessage ? " · édition live activée" : ""})`
+  );
 
   updateBotPresence(client);
-  initialTimeoutHandle = setTimeout(() => runCheckCycle(client), 15_000);
-  intervalHandle = setInterval(() => runCheckCycle(client), intervalMs);
+  initialTimeoutHandle = setTimeout(() => runCheckCycle(client, { forceAll: true }), 15_000);
+  intervalHandle = setInterval(() => runCheckCycle(client, { forceAll: false }), TICK_INTERVAL_MS);
 }
 
 export function stopScheduler() {

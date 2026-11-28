@@ -27,6 +27,13 @@ function getTagValue(xml, tag) {
   return m ? decodeXmlEntities(cleanWhitespace(m[1])) : "";
 }
 
+function parseFrDateToIso(str) {
+  const m = String(str || "").trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return null;
+  const [, dd, mm, yyyy] = m;
+  return `${yyyy}-${mm}-${dd}T12:00:00+01:00`;
+}
+
 export function parseChronopostEventsFromXml(xml) {
   const eventBlocks = [...xml.matchAll(/<events>([\s\S]*?)<\/events>/gi)];
   const parsed = [];
@@ -34,6 +41,10 @@ export function parseChronopostEventsFromXml(xml) {
   let companionParcel = null;
   let parcelRank = null;
   let deliveryType = null;
+  let deliveryInstruction = null;
+  let rescheduledDate = null;
+  let deliverySlot = null;
+  let coldChain = null;
 
   for (let i = 0; i < eventBlocks.length; i++) {
     const block = eventBlocks[i][1];
@@ -46,6 +57,8 @@ export function parseChronopostEventsFromXml(xml) {
 
     // Extraire les paires infoCompList
     const details = [];
+    let evtInstruction = null;
+    let evtRescheduleDate = null;
     const infoBlocks = [...block.matchAll(/<infoCompList>([\s\S]*?)<\/infoCompList>/gi)];
     for (const ib of infoBlocks) {
       const name = getTagValue(ib[1], "name");
@@ -61,6 +74,19 @@ export function parseChronopostEventsFromXml(xml) {
         parcelRank = value;
       } else if (lower.includes("type de livraison")) {
         deliveryType = value;
+      } else if (lower.includes("instruction choisie")) {
+        deliveryInstruction = value;
+        evtInstruction = value;
+      } else if (lower.includes("date de relivraison") || lower.includes("date prévue")) {
+        rescheduledDate = value;
+        evtRescheduleDate = value;
+      } else if (lower.includes("créneau") || lower.includes("creneau") || lower.includes("tranche horaire")) {
+        deliverySlot = value;
+        details.unshift(`Créneau : ${value}`);
+      } else if (lower.includes("type de froid")) {
+        if (!/ambiant/i.test(value)) {
+          coldChain = value;
+        }
       }
 
       if (lower === "commentaire") {
@@ -72,6 +98,13 @@ export function parseChronopostEventsFromXml(xml) {
       } else if (lower.includes("point de proximité")) {
         details.push(value);
       }
+    }
+
+    if (evtInstruction) {
+      const suffix = evtRescheduleDate ? ` (${evtRescheduleDate})` : "";
+      details.unshift(`${evtInstruction}${suffix}`);
+    } else if (evtRescheduleDate) {
+      details.push(`Relivraison prévue le ${evtRescheduleDate}`);
     }
 
     let location = officeLabel;
@@ -100,6 +133,10 @@ export function parseChronopostEventsFromXml(xml) {
       companionParcel,
       parcelRank,
       deliveryType,
+      deliveryInstruction,
+      rescheduledDate,
+      deliverySlot,
+      coldChain,
     },
   };
 }
@@ -142,12 +179,14 @@ export async function queryChronopostWs(trackingId) {
     ? events.find((e) => ["D", "DL", "DI1"].includes(e.code.toUpperCase())) || latest
     : null;
 
-  // Chercher une mention de date prévue dans les labels ("Livraison prévue ...")
+  // Chercher une mention de date prévue dans les labels ("Livraison prévue ...") ou date de relivraison
   let estimatedDelivery = null;
   if (!isDelivered) {
     const estEvt = events.find((e) => /livraison pr[ée]vue/i.test(e.label));
     if (estEvt) {
       estimatedDelivery = estEvt.label;
+    } else if (meta.rescheduledDate) {
+      estimatedDelivery = parseFrDateToIso(meta.rescheduledDate) || meta.rescheduledDate;
     }
   }
 

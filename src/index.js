@@ -67,7 +67,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   if (config.notifyOnStartup && config.ownerId) {
     try {
       const owner = await readyClient.users.fetch(config.ownerId);
-      await owner.send("🟢 **Package Tracker v2** est en ligne ! Envoie-moi un numéro de suivi ici quand tu veux.");
+      await owner.send("🟢 **Package Tracker v2.0.1** est en ligne ! Envoie-moi un numéro de suivi ici quand tu veux.");
     } catch (err) {
       logger.warn("BOT", "Impossible d'envoyer le message de démarrage au propriétaire", err);
     }

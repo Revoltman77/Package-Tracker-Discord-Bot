@@ -9,7 +9,12 @@ import {
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
-import { buildCarrierTrackingUrl, config, getCarrierMeta } from "../config.js";
+import {
+  buildCarrierLiveMapUrl,
+  buildCarrierTrackingUrl,
+  config,
+  getCarrierMeta,
+} from "../config.js";
 import { CATEGORY_META } from "../trackers/types.js";
 import {
   buildProgressBar,
@@ -70,8 +75,16 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
     `${progressBar}  \`Étape ${stepId}/${stepTotal}\` — *${catMeta.labelFr}*`,
   ];
 
+  const isOutForDelivery = trackingData.category === "out_for_delivery" && !trackingData.isFinal;
+  const liveMapUrl = isOutForDelivery
+    ? buildCarrierLiveMapUrl(trackingData.carrier, trackingData.trackingId)
+    : null;
+
   if (pkg?.id) {
-    descParts.push(`ID suivi : \`#${pkg.id}\` · Vérification auto toutes les **${config.checkIntervalMinutes} min**`);
+    const intervalText = isOutForDelivery
+      ? `⚡ Suivi rapide jour J : toutes les **${config.deliveryCheckIntervalMinutes} min**`
+      : `Vérification auto toutes les **${config.checkIntervalMinutes} min**`;
+    descParts.push(`ID suivi : \`#${pkg.id}\` · ${intervalText}`);
   }
 
   embed.setDescription(descParts.join("\n"));
@@ -126,11 +139,45 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
     });
   }
 
-  // Métadonnées utiles (ex: colis groupé Chronopost, pays d'origine Cainiao)
+  // Encart dédié le jour J (en cours de livraison)
+  if (isOutForDelivery) {
+    const deliveryLines = [];
+    if (trackingData.meta?.deliverySlot) {
+      deliveryLines.push(`🕒 **Créneau annoncé :** ${trackingData.meta.deliverySlot}`);
+    }
+    if (trackingData.meta?.deliveryType) {
+      deliveryLines.push(`🔐 **Mode :** ${trackingData.meta.deliveryType}`);
+    }
+    if (liveMapUrl) {
+      deliveryLines.push(
+        "📍 **Carte du camion en direct** disponible sur Chronopost *(code postal requis)* via le bouton **Localiser le camion** ci-dessous."
+      );
+    }
+    if (deliveryLines.length > 0) {
+      embed.addFields({
+        name: "🚚 Livraison en cours aujourd'hui",
+        value: truncate(deliveryLines.join("\n"), 1020),
+        inline: false,
+      });
+    }
+  }
+
+  // Métadonnées utiles (ex: colis groupé Chronopost, instructions, pays d'origine Cainiao)
   const metaParts = [];
   if (trackingData.meta?.parcelRank) metaParts.push(`Colis **${trackingData.meta.parcelRank}**`);
   if (trackingData.meta?.companionParcel) metaParts.push(`Colis associé : \`${trackingData.meta.companionParcel}\``);
-  if (trackingData.meta?.deliveryType) metaParts.push(`Mode : ${trackingData.meta.deliveryType}`);
+  if (trackingData.meta?.deliveryType && !isOutForDelivery) {
+    metaParts.push(`Mode : ${trackingData.meta.deliveryType}`);
+  }
+  if (trackingData.meta?.deliverySlot && !isOutForDelivery) {
+    metaParts.push(`Créneau : ${trackingData.meta.deliverySlot}`);
+  }
+  if (trackingData.meta?.deliveryInstruction) {
+    metaParts.push(`Instruction : ${trackingData.meta.deliveryInstruction}`);
+  }
+  if (trackingData.meta?.coldChain) {
+    metaParts.push(`Transport : ${trackingData.meta.coldChain}`);
+  }
   if (trackingData.meta?.originCountry && trackingData.meta?.destCountry) {
     metaParts.push(`Trajet : ${trackingData.meta.originCountry} → ${trackingData.meta.destCountry}`);
   }
@@ -197,10 +244,10 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
 
     const row2Buttons = [
       new ButtonBuilder()
-        .setLabel("Suivi en ligne")
-        .setEmoji("🔗")
+        .setLabel(liveMapUrl ? "Localiser le camion" : "Suivi en ligne")
+        .setEmoji(liveMapUrl ? "📍" : "🔗")
         .setStyle(ButtonStyle.Link)
-        .setURL(trackingUrl),
+        .setURL(liveMapUrl || trackingUrl),
     ];
 
     if (trackingData.carrier === "colisprive") {
@@ -225,10 +272,10 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
   } else {
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder()
-        .setLabel("Suivi en ligne")
-        .setEmoji("🔗")
+        .setLabel(liveMapUrl ? "Localiser le camion" : "Suivi en ligne")
+        .setEmoji(liveMapUrl ? "📍" : "🔗")
         .setStyle(ButtonStyle.Link)
-        .setURL(trackingUrl)
+        .setURL(liveMapUrl || trackingUrl)
     );
     components.push(row);
   }
@@ -338,7 +385,7 @@ export function buildPackageListMessage(packages, { archived = false } = {}) {
     .setDescription(
       archived
         ? "Sélectionne un colis dans le menu ci-dessous pour revoir son historique complet."
-        : `Vérification automatique toutes les **${config.checkIntervalMinutes} min**. Sélectionne un colis ci-dessous pour voir sa carte détaillée.`
+        : `Vérification auto toutes les **${config.checkIntervalMinutes} min** (**${config.deliveryCheckIntervalMinutes} min** le jour de livraison). Sélectionne un colis ci-dessous pour voir sa carte détaillée.`
     )
     .setTimestamp();
 
@@ -599,5 +646,7 @@ export function buildHelpEmbed() {
         ].join("\n"),
       }
     )
-    .setFooter({ text: `Vérification automatique toutes les ${config.checkIntervalMinutes} minutes` });
+    .setFooter({
+      text: `Vérification auto toutes les ${config.checkIntervalMinutes} min (${config.deliveryCheckIntervalMinutes} min le jour de livraison)`,
+    });
 }

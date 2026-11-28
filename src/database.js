@@ -94,6 +94,8 @@ function createSchema(db) {
       last_pickup_point TEXT,
       tracking_url TEXT,
       extra_meta TEXT,
+      live_channel_id TEXT,
+      live_message_id TEXT,
       consecutive_errors INTEGER DEFAULT 0,
       last_error TEXT,
       last_check TEXT,
@@ -149,6 +151,14 @@ function migrateV2Columns(db) {
   if (!cols.includes("carrier_locked")) {
     db.exec("ALTER TABLE packages ADD COLUMN carrier_locked INTEGER DEFAULT 0");
     logger.info("DB", "Colonne packages.carrier_locked ajoutée.");
+  }
+  if (!cols.includes("live_channel_id")) {
+    db.exec("ALTER TABLE packages ADD COLUMN live_channel_id TEXT");
+    logger.info("DB", "Colonne packages.live_channel_id ajoutée.");
+  }
+  if (!cols.includes("live_message_id")) {
+    db.exec("ALTER TABLE packages ADD COLUMN live_message_id TEXT");
+    logger.info("DB", "Colonne packages.live_message_id ajoutée.");
   }
 }
 
@@ -329,6 +339,8 @@ export function updatePackageState(id, patch) {
     lastPickupPoint: "last_pickup_point",
     trackingUrl: "tracking_url",
     extraMeta: "extra_meta",
+    liveChannelId: "live_channel_id",
+    liveMessageId: "live_message_id",
     consecutiveErrors: "consecutive_errors",
     lastError: "last_error",
     deliveredAt: "delivered_at",
@@ -357,6 +369,16 @@ export function renamePackage(id, newName) {
   getDb()
     .prepare("UPDATE packages SET name = ?, updated_at = datetime('now') WHERE id = ?")
     .run(newName ? newName.trim() : null, id);
+  return getPackageById(id);
+}
+
+export function savePackageLiveMessage(id, channelId, messageId) {
+  if (!id || !channelId || !messageId) return null;
+  getDb()
+    .prepare(
+      "UPDATE packages SET live_channel_id = ?, live_message_id = ?, updated_at = datetime('now') WHERE id = ?"
+    )
+    .run(String(channelId), String(messageId), id);
   return getPackageById(id);
 }
 

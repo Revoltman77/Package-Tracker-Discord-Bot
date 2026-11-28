@@ -5,6 +5,7 @@ import {
   getArchivedPackagesByUser,
   getUserDefaultPostalCode,
   renamePackage,
+  savePackageLiveMessage,
   setUserDefaultPostalCode,
 } from "../database.js";
 import { extractTrackingRequestsFromText } from "../trackers/detector.js";
@@ -196,7 +197,10 @@ export async function handleDirectMessage(message) {
         cardBuffer: res.cardBuffer,
       });
       payload.content = `✅ Transporteur de **${res.pkg.name || res.pkg.tracking_id}** (\`#${res.pkg.id}\`) mis à jour vers **${meta.emoji} ${meta.name}** :`;
-      await message.channel.send(payload);
+      const sent = await message.channel.send(payload);
+      if (sent?.id && sent?.channelId) {
+        savePackageLiveMessage(res.pkg.id, sent.channelId, sent.id);
+      }
       updateBotPresence(message.client);
       return;
     }
@@ -241,7 +245,10 @@ export async function handleDirectMessage(message) {
             changes: result.changes || null,
             cardBuffer: result.cardBuffer,
           });
-          await message.channel.send(payload);
+          const sent = await message.channel.send(payload);
+          if (sent?.id && sent?.channelId && result.pkg?.id) {
+            savePackageLiveMessage(result.pkg.id, sent.channelId, sent.id);
+          }
         }
       } catch (err) {
         logger.error("DM", `Erreur traitement ${req.trackingId}`, err);

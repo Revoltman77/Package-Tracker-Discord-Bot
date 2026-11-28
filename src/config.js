@@ -29,6 +29,18 @@ const allowedSet = new Set([
 ]);
 if (ownerId) allowedSet.add(ownerId);
 
+const checkIntervalMinutes = Math.max(
+  2,
+  Number(process.env.CHECK_INTERVAL_MINUTES || raw.checkIntervalMinutes || 10)
+);
+const deliveryCheckIntervalMinutes = Math.max(
+  2,
+  Math.min(
+    checkIntervalMinutes,
+    Number(process.env.DELIVERY_CHECK_INTERVAL_MINUTES || raw.deliveryCheckIntervalMinutes || 4)
+  )
+);
+
 export const config = {
   token: process.env.DISCORD_TOKEN || raw.token || "",
   clientId: process.env.DISCORD_CLIENT_ID || raw.clientId || "",
@@ -38,7 +50,12 @@ export const config = {
     process.env.RESTRICT_TO_ALLOWED_USERS !== undefined
       ? process.env.RESTRICT_TO_ALLOWED_USERS !== "false"
       : raw.restrictToAllowedUsers !== false,
-  checkIntervalMinutes: Math.max(2, Number(process.env.CHECK_INTERVAL_MINUTES || raw.checkIntervalMinutes || 10)),
+  checkIntervalMinutes,
+  deliveryCheckIntervalMinutes,
+  editLiveMessage:
+    process.env.EDIT_LIVE_MESSAGE !== undefined
+      ? process.env.EDIT_LIVE_MESSAGE === "true"
+      : Boolean(raw.editLiveMessage),
   notifyOnStartup:
     process.env.NOTIFY_ON_STARTUP !== undefined
       ? process.env.NOTIFY_ON_STARTUP === "true"
@@ -68,6 +85,7 @@ export const CARRIERS = {
     accentHex: "#3B9EFF",
     colorInt: 0x0072ce,
     trackingUrl: "https://www.chronopost.fr/tracking-no-cms/suivi-page?langue=fr&listeNumerosLT={id}",
+    liveMapUrl: "https://www.chronopost.fr/tracking-no-cms/suivi-page?langue=fr&listeNumerosLT={id}",
     liveKeyless: true,
   },
   colissimo: {
@@ -246,4 +264,10 @@ export function buildCarrierTrackingUrl(carrierId, trackingId, explicitUrl = nul
   if (explicitUrl && /^https?:\/\//i.test(explicitUrl)) return explicitUrl;
   const meta = getCarrierMeta(carrierId);
   return meta.trackingUrl.replace("{id}", encodeURIComponent(trackingId));
+}
+
+export function buildCarrierLiveMapUrl(carrierId, trackingId) {
+  const meta = getCarrierMeta(carrierId);
+  if (!meta.liveMapUrl) return null;
+  return meta.liveMapUrl.replace("{id}", encodeURIComponent(trackingId));
 }

@@ -102,8 +102,30 @@ export async function generateTrackingCard(trackingData, packageName = null) {
     }
   }
 
-  // Encarts bas (Livraison / Point de retrait)
+  // Encarts bas (Livraison en cours / Livraison / Point de retrait)
   const infoCards = [];
+  if (!trackingData.isFinal && trackingData.category === "out_for_delivery") {
+    const outParts = [];
+    if (trackingData.meta?.deliverySlot) {
+      outParts.push(`Créneau : ${trackingData.meta.deliverySlot}`);
+    }
+    if (trackingData.meta?.deliveryType) {
+      outParts.push(trackingData.meta.deliveryType);
+    }
+    if (outParts.length === 0) {
+      outParts.push(
+        trackingData.carrier === "chronopost"
+          ? "Tournée livreur en cours  •  Carte live disponible sur Chronopost"
+          : "Votre colis est en tournée avec le livreur"
+      );
+    }
+    infoCards.push({
+      title: "LIVRAISON EN COURS AUJOURD'HUI",
+      value: truncate(outParts.join("  •  "), 74),
+      accent: "#38BDF8",
+    });
+  }
+
   if (trackingData.isFinal && trackingData.deliveryDate) {
     infoCards.push({
       title: "LIVRÉ LE",

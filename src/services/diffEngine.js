@@ -1,6 +1,16 @@
-import { getCarrierMeta } from "../config.js";
+import { config, getCarrierMeta } from "../config.js";
 import { CATEGORY_META } from "../trackers/types.js";
 import { formatDateLongFr, formatShortDateTimeFr, truncate } from "../utils/format.js";
+
+function parseStoredMeta(rawMeta) {
+  if (!rawMeta) return {};
+  if (typeof rawMeta === "object") return rawMeta;
+  try {
+    return JSON.parse(rawMeta) || {};
+  } catch {
+    return {};
+  }
+}
 
 function formatEtaDisplay(eta) {
   if (!eta) return null;
@@ -24,6 +34,8 @@ export function computePackageDiff(prevPkg, nextData, newEvents = []) {
     carrierDetected: null,
     estimatedDeliveryChanged: null,
     pickupPointChanged: null,
+    deliverySlotChanged: null,
+    enteredOutForDelivery: false,
     justDelivered: false,
     enteredException: false,
     summaryLines: [],
@@ -106,14 +118,43 @@ export function computePackageDiff(prevPkg, nextData, newEvents = []) {
     changes.summaryLines.push(`📍 **Point de retrait** : ${nextPickup}`);
   }
 
-  // 7. Livraison finale
+  // 6b. Créneau horaire de livraison annoncé ou modifié (ex: Chronopost Predict si présent)
+  const prevMeta = parseStoredMeta(prevPkg.extra_meta);
+  const prevSlot = (prevMeta.deliverySlot || "").trim() || null;
+  const nextSlot = (nextData.meta?.deliverySlot || "").trim() || null;
+  if (nextSlot && nextSlot !== prevSlot && !nextData.isFinal) {
+    changes.deliverySlotChanged = { from: prevSlot, to: nextSlot };
+    changes.hasChanges = true;
+    changes.summaryLines.push(`🕒 **Créneau de livraison** : **${nextSlot}**`);
+  }
+
+  // 7. Entrée en tournée de livraison (jour J)
+  if (
+    nextData.category === "out_for_delivery" &&
+    prevPkg.last_category !== "out_for_delivery" &&
+    !nextData.isFinal
+  ) {
+    changes.enteredOutForDelivery = true;
+    changes.hasChanges = true;
+    if (nextData.carrier === "chronopost") {
+      changes.summaryLines.push(
+        `🚚 **En cours de livraison aujourd'hui !** Suivi accéléré (${config.deliveryCheckIntervalMinutes} min) · Clique sur **📍 Localiser le camion** pour suivre le livreur.`
+      );
+    } else {
+      changes.summaryLines.push(
+        `🚚 **En cours de livraison aujourd'hui !** Vérification accélérée toutes les ${config.deliveryCheckIntervalMinutes} min.`
+      );
+    }
+  }
+
+  // 8. Livraison finale
   if (nextData.isFinal && prevPkg.status !== "delivered") {
     changes.justDelivered = true;
     changes.hasChanges = true;
     changes.summaryLines.unshift("🎉 **Votre colis a été livré !** Le suivi passe automatiquement en archive.");
   }
 
-  // 8. Entrée en incident / alerte
+  // 9. Entrée en incident / alerte
   if (nextData.category === "exception" && (prevPkg.last_category !== "exception" || newEvents.length > 0)) {
     changes.enteredException = true;
     changes.hasChanges = true;
@@ -134,6 +175,9 @@ export function computePackageDiff(prevPkg, nextData, newEvents = []) {
     changes.pushHeadline = `🎉 **${titleTag}** — Colis livré !${locSuffix}`;
   } else if (changes.enteredException) {
     changes.pushHeadline = `⚠️ **${titleTag}** — ${truncate(nextData.status, 110)}${locSuffix}`;
+  } else if (changes.enteredOutForDelivery) {
+    const slotSuffix = nextSlot ? ` · Créneau ${nextSlot}` : "";
+    changes.pushHeadline = `🚚 **${titleTag}** — En cours de livraison aujourd'hui !${slotSuffix}${locSuffix}`;
   } else if (nextData.category === "pickup_ready") {
     changes.pushHeadline = `🏪 **${titleTag}** — Disponible au point relais !${locSuffix}`;
   } else if (newEvents.length > 0) {

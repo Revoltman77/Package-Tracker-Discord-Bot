@@ -7,6 +7,7 @@ import {
   getPackageById,
   getUserDefaultPostalCode,
   renamePackage,
+  savePackageLiveMessage,
 } from "../database.js";
 import {
   buildCarrierPickerMessage,
@@ -108,8 +109,16 @@ async function handleButton(interaction) {
         files: updatedPayload.files,
         components: updatedPayload.components,
       })
+      .then(() => {
+        if (interaction.message?.id && interaction.message?.channelId) {
+          savePackageLiveMessage(result.pkg.id, interaction.message.channelId, interaction.message.id);
+        }
+      })
       .catch(async () => {
-        await interaction.followUp(updatedPayload).catch(() => {});
+        const sent = await interaction.followUp(updatedPayload).catch(() => null);
+        if (sent?.id && sent?.channelId) {
+          savePackageLiveMessage(result.pkg.id, sent.channelId, sent.id);
+        }
       });
 
     if (result.changes.justDelivered) {
@@ -219,7 +228,10 @@ async function handleButton(interaction) {
       cardBuffer: res.cardBuffer,
     });
 
-    await interaction.editReply(payload);
+    const sent = await interaction.editReply(payload);
+    if (sent?.id && sent?.channelId && res.pkg?.id) {
+      savePackageLiveMessage(res.pkg.id, sent.channelId, sent.id);
+    }
     return;
   }
 
@@ -277,7 +289,10 @@ async function handleSelectMenu(interaction) {
     const cardBuffer = await buildCardSafe(trackingData, pkg.name);
     const payload = buildPackageMessage(pkg, trackingData, { mode: "view", cardBuffer });
 
-    await interaction.editReply(payload);
+    const sent = await interaction.editReply(payload);
+    if (sent?.id && sent?.channelId && pkg?.id) {
+      savePackageLiveMessage(pkg.id, sent.channelId, sent.id);
+    }
     return;
   }
 
@@ -315,7 +330,10 @@ async function handleSelectMenu(interaction) {
       cardBuffer: res.cardBuffer,
     });
     if (interaction.channel) {
-      await interaction.channel.send(payload).catch(() => {});
+      const sent = await interaction.channel.send(payload).catch(() => null);
+      if (sent?.id && sent?.channelId && res.pkg?.id) {
+        savePackageLiveMessage(res.pkg.id, sent.channelId, sent.id);
+      }
     }
     updateBotPresence(interaction.client);
   }
@@ -389,7 +407,10 @@ async function handleModalSubmit(interaction) {
     });
     payload.content = `✅ **${meta.emoji} ${meta.name}** configuré avec le code postal \`${cp}\` :`;
 
-    await interaction.editReply(payload);
+    const sent = await interaction.editReply(payload);
+    if (sent?.id && sent?.channelId && res.pkg?.id) {
+      savePackageLiveMessage(res.pkg.id, sent.channelId, sent.id);
+    }
     updateBotPresence(interaction.client);
   }
 }

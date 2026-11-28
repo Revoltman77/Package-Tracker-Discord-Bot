@@ -20,6 +20,10 @@ import {
   buildPostalCodeModal,
 } from "../src/services/messageBuilder.js";
 import { resolveCarrierAlias } from "../src/services/packageService.js";
+import {
+  getPackageCheckIntervalMinutes,
+  isPackageDueForCheck,
+} from "../src/services/scheduler.js";
 import { getDb } from "../src/database.js";
 
 console.log("=== 1. Test extraction DM (texte libre, noms, code postal, URLs, anti-faux-positifs) ===");
@@ -78,12 +82,21 @@ const sampleChronoXml = `
     <zipCode>69000</zipCode>
   </events>
   <events>
+    <code>CL</code>
+    <eventDate>2026-06-10T16:30:00+02:00</eventDate>
+    <eventLabel>Instruction de livraison reçue</eventLabel>
+    <infoCompList><name>Origine</name><value>Destinataire</value></infoCompList>
+    <infoCompList><name>Date de relivraison</name><value>11/06/2026</value></infoCompList>
+    <infoCompList><name>Instruction choisie</name><value>Reprogrammation de la date de livraison</value></infoCompList>
+  </events>
+  <events>
     <code>TA</code>
     <eventDate>2026-06-11T08:15:00+02:00</eventDate>
     <eventLabel>Colis en cours de livraison par le livreur</eventLabel>
     <officeLabel>PARIS CHRONOPOST</officeLabel>
     <zipCode>75001</zipCode>
-    <infoCompList><name>Type de livraison</name><value>Livraison Standard</value></infoCompList>
+    <infoCompList><name>Type de livraison</name><value>Livraison avec Chrono Pass sécurisé</value></infoCompList>
+    <infoCompList><name>Type de froid</name><value>Température ambiante</value></infoCompList>
   </events>
   <events>
     <code>D</code>
@@ -96,11 +109,17 @@ const sampleChronoXml = `
   </events>
 </listEventInfoComp></return></ns2:trackSkybillV2Response></soap:Body></soap:Envelope>`;
 const parsedChrono = parseChronopostEventsFromXml(sampleChronoXml);
-assert.equal(parsedChrono.events.length, 3);
+assert.equal(parsedChrono.events.length, 4);
 assert.equal(parsedChrono.events[0].label, "Livraison effectuée");
 assert.equal(parsedChrono.events[0].details[0], "Colis remis contre code PIN");
+assert.equal(parsedChrono.meta.deliveryType, "Livraison avec Chrono Pass sécurisé");
+assert.equal(parsedChrono.meta.deliveryInstruction, "Reprogrammation de la date de livraison");
+assert.equal(parsedChrono.meta.rescheduledDate, "11/06/2026");
+assert.equal(parsedChrono.meta.coldChain, null);
+const clEvent = parsedChrono.events.find((e) => e.code === "CL");
+assert.ok(clEvent.details[0].includes("Reprogrammation de la date de livraison"));
 assert.ok(parsedChrono.pickupPoint.includes("75001"));
-console.log("  ✓ Parseur XML Chronopost OK");
+console.log("  ✓ Parseur XML Chronopost (v2.0.1 enrichi) OK");
 
 console.log("=== 4. Test parseur HTML Colis Privé ===");
 const sampleCpHtml = `
@@ -187,7 +206,61 @@ assert.ok(
 );
 console.log(`  ✓ Diff, PNG (${pngBuf.length} octets), boutons, modals et embeds OK`);
 
-console.log("=== 6. Test SQLite v2 (migration + index partiel + user_settings) ===");
+console.log("=== 5b. Test mode livraison jour J Chronopost (bouton carte live, diff, PNG, scheduler adaptatif) ===");
+const outForDeliveryData = {
+  ...mockTrackingData,
+  status: "Colis en cours de livraison par le livreur",
+  category: "out_for_delivery",
+  isFinal: false,
+  stepId: 4,
+  deliveryDate: null,
+  pickupPoint: null,
+  events: parsedChrono.events.slice(1),
+};
+const prevInTransitPkg = {
+  ...fakePrevPkg,
+  last_status: "Colis en cours d'acheminement",
+  last_category: "in_transit",
+  last_step_id: 3,
+};
+const diffOut = computePackageDiff(prevInTransitPkg, outForDeliveryData, [parsedChrono.events[1]]);
+assert.equal(diffOut.enteredOutForDelivery, true);
+assert.ok(diffOut.pushHeadline.includes("En cours de livraison"));
+assert.ok(diffOut.summaryLines.some((l) => l.includes("Localiser le camion")));
+
+const outPngBuf = await generateTrackingCard(outForDeliveryData, "Colis Jour J");
+assert.ok(Buffer.isBuffer(outPngBuf) && outPngBuf.length > 5000);
+
+const outMsg = buildPackageMessage(prevInTransitPkg, outForDeliveryData, {
+  mode: "update",
+  changes: diffOut,
+  cardBuffer: outPngBuf,
+});
+const row2Labels = outMsg.components[1].components.map((b) => b.data.label);
+assert.ok(row2Labels.includes("Localiser le camion"));
+assert.ok(outMsg.embeds[0].data.fields.some((f) => f.name.includes("Livraison en cours aujourd'hui")));
+
+// Une fois livré, le bouton revient à "Suivi en ligne"
+const deliveredRow2Labels = msg.components[1].components.map((b) => b.data.label);
+assert.ok(deliveredRow2Labels.includes("Suivi en ligne"));
+
+// Scheduler adaptatif : 4 min le jour J vs 10 min en transit
+const testCfg = { checkIntervalMinutes: 10, deliveryCheckIntervalMinutes: 4 };
+const nowMs = Date.UTC(2026, 5, 11, 10, 10, 0);
+const fiveMinAgoSql = "2026-06-11 10:05:00";
+assert.equal(getPackageCheckIntervalMinutes({ last_category: "out_for_delivery" }, testCfg), 4);
+assert.equal(getPackageCheckIntervalMinutes({ last_category: "in_transit" }, testCfg), 10);
+assert.equal(
+  isPackageDueForCheck({ last_category: "out_for_delivery", last_check: fiveMinAgoSql }, nowMs, testCfg),
+  true
+);
+assert.equal(
+  isPackageDueForCheck({ last_category: "in_transit", last_check: fiveMinAgoSql }, nowMs, testCfg),
+  false
+);
+console.log(`  ✓ Jour J Chronopost (PNG ${outPngBuf.length} octets, bouton carte live, scheduler adaptatif) OK`);
+
+console.log("=== 6. Test SQLite v2 (migration + index partiel + user_settings + live message) ===");
 const tmpDbPath = join(ROOT_DIR, "data", "test-tmp.db");
 const tmpDb = getDb(tmpDbPath);
 tmpDb
@@ -207,11 +280,16 @@ tmpDb
 tmpDb
   .prepare("INSERT INTO user_settings (user_id, default_postal_code) VALUES ('111111111111111111', '75001')")
   .run();
+tmpDb
+  .prepare("UPDATE packages SET live_channel_id = '999', live_message_id = '888' WHERE tracking_id = 'TESTCP123456' AND status = 'active'")
+  .run();
 const row = tmpDb
-  .prepare("SELECT postal_code, carrier_locked FROM packages WHERE tracking_id = 'TESTCP123456' AND status = 'active'")
+  .prepare("SELECT postal_code, carrier_locked, live_channel_id, live_message_id FROM packages WHERE tracking_id = 'TESTCP123456' AND status = 'active'")
   .get();
 assert.equal(row.postal_code, "75001");
 assert.equal(row.carrier_locked, 1);
+assert.equal(row.live_channel_id, "999");
+assert.equal(row.live_message_id, "888");
 tmpDb.close();
 for (const ext of ["", "-shm", "-wal"]) {
   const f = tmpDbPath + ext;
