@@ -1,4 +1,5 @@
-import { getCarrierMeta, isUserAllowed } from "../config.js";
+import { AttachmentBuilder } from "discord.js";
+import { config, getCarrierMeta, isUserAllowed } from "../config.js";
 import {
   findUserPackageByQuery,
   getActivePackagesByUser,
@@ -6,12 +7,14 @@ import {
   getUserDefaultPostalCode,
   renamePackage,
   savePackageLiveMessage,
+  setPackagePickupCode,
   setUserDefaultPostalCode,
 } from "../database.js";
 import { extractTrackingRequestsFromText } from "../trackers/detector.js";
 import {
   buildCarrierPickerMessage,
   buildHelpEmbed,
+  buildMorningBriefMessage,
   buildNotFoundMessage,
   buildPackageListMessage,
   buildPackageMessage,
@@ -24,8 +27,12 @@ import {
 } from "../services/packageService.js";
 import {
   checkSinglePackageAndNotify,
+  triggerImapSync,
   updateBotPresence,
 } from "../services/scheduler.js";
+import { buildPackagesCsv, buildStatsEmbed, computeUserStats } from "../services/statsService.js";
+import { buildHealthEmbed } from "../services/healthServer.js";
+import { testExternalChannels } from "../services/notifications.js";
 import { logger } from "../utils/logger.js";
 
 /**
@@ -69,6 +76,90 @@ export async function handleDirectMessage(message) {
     if (["archives", "archive", "historique", "livres", "livrés"].includes(lower)) {
       const archived = getArchivedPackagesByUser(userId, 15);
       await message.reply(buildPackageListMessage(archived, { archived: true }));
+      return;
+    }
+
+    // 3b. Statistiques de livraison
+    if (["stats", "statistiques", "stat"].includes(lower)) {
+      const stats = computeUserStats(userId);
+      await message.reply({ embeds: [buildStatsEmbed(stats)] });
+      return;
+    }
+
+    // 3c. Santé du bot
+    if (["sante", "santé", "health", "ping"].includes(lower)) {
+      await message.reply({ embeds: [buildHealthEmbed(message.client)] });
+      return;
+    }
+
+    // 3d. Briefing manuel
+    if (["brief", "briefing"].includes(lower)) {
+      const packages = getActivePackagesByUser(userId);
+      if (packages.length === 0) {
+        await message.reply("📭 Aucun colis actif pour le briefing.");
+        return;
+      }
+      await message.reply(buildMorningBriefMessage(packages));
+      return;
+    }
+
+    // 3e. Synchronisation manuelle e-mail IMAP
+    if (["emails", "email", "mail", "mails", "imap"].includes(lower)) {
+      if (!config.imap.enabled) {
+        await message.reply(
+          "📧 L'import automatique par e-mail (IMAP) est désactivé.\nRenseigne `IMAP_USER` et `IMAP_PASS` dans `.env` (ex. mot de passe d'application Gmail) pour l'activer !"
+        );
+        return;
+      }
+      const loading = await message.reply(`📧 Synchronisation IMAP sur **${config.imap.host}** (\`${config.imap.mailbox}\`)…`);
+      const res = await triggerImapSync(message.client);
+      if (!res.ok) {
+        await loading.edit(`⚠️ Synchronisation IMAP interrompue : ${res.error || res.reason}`).catch(() => {});
+        return;
+      }
+      const s = res.stats;
+      await loading
+        .edit(
+          `✅ Synchronisation IMAP terminée : **${s.checked}** nouveau(x) e-mail(s) analysé(s) · **${s.added}** colis ajouté(s) · **${s.codesUpdated}** code(s) retrait mis à jour.`
+        )
+        .catch(() => {});
+      return;
+    }
+
+    // 3f. Export CSV Excel FR
+    if (["export", "exporter", "csv"].includes(lower)) {
+      const csvBuf = buildPackagesCsv(userId);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const file = new AttachmentBuilder(csvBuf, { name: `colis-export-${dateStr}.csv` });
+      await message.reply({
+        content: "📄 Voici l'export CSV (UTF-8 Excel FR) de tous tes colis :",
+        files: [file],
+      });
+      return;
+    }
+
+    // 3g. Test des canaux externes (Webhook / Home Assistant / SMS / ntfy)
+    if (["tester", "test"].includes(cmd)) {
+      const target = (restWords[0] || "all").toLowerCase();
+      const normalizedTarget = ["webhook", "homeassistant", "ha", "sms", "ntfy"].includes(target)
+        ? target === "ha"
+          ? "homeassistant"
+          : target
+        : "all";
+      const loading = await message.reply("🧪 Test des canaux externes en cours…");
+      const results = await testExternalChannels(normalizedTarget);
+      const lines = [];
+      const fmt = (label, res) => {
+        if (!res) return;
+        if (res.skipped) lines.push(`⚪ **${label}** : non configuré (${res.reason})`);
+        else if (res.ok) lines.push(`✅ **${label}** : OK${res.latencyMs ? ` (${res.latencyMs} ms)` : ""}`);
+        else lines.push(`❌ **${label}** : échec (${res.error || res.results?.find((r) => !r.ok)?.error || "erreur"})`);
+      };
+      fmt("Webhook", results.webhook);
+      fmt("Home Assistant", results.homeAssistant);
+      fmt("SMS Free Mobile", results.sms);
+      fmt("ntfy.sh", results.ntfy);
+      await loading.edit(`🧪 **Test des canaux externes**\n${lines.join("\n")}`).catch(() => {});
       return;
     }
 
@@ -126,6 +217,33 @@ export async function handleDirectMessage(message) {
       }
       const updated = renamePackage(pkg.id, newName);
       await message.reply(`✏️ Colis \`#${updated.id}\` (\`${updated.tracking_id}\`) renommé en **${updated.name}**.`);
+      return;
+    }
+
+    // 6b. Enregistrer / consulter / effacer le code de retrait / Chrono Pass (ex: "code #1 4829")
+    if (["code", "pin", "chronopass", "retrait"].includes(cmd) && restWords.length >= 1) {
+      const target = restWords[0];
+      const pkg = findUserPackageByQuery(userId, target);
+      if (!pkg) {
+        await message.reply(`❌ Aucun colis trouvé pour \`${target}\`. Exemple : \`code #1 4829\``);
+        return;
+      }
+      if (restWords.length === 1) {
+        await message.reply(
+          pkg.pickup_code
+            ? `🔑 Code de retrait pour **${pkg.name || pkg.tracking_id}** (\`#${pkg.id}\`) : \`${pkg.pickup_code}\``
+            : `🔑 Aucun code enregistré pour **${pkg.name || pkg.tracking_id}** (\`#${pkg.id}\`). Ajoute-le avec \`code #${pkg.id} 4829\`.`
+        );
+        return;
+      }
+      const rawCode = restWords.slice(1).join(" ").trim();
+      const cleared = ["off", "none", "aucun", "suppr", "effacer", "-"].includes(rawCode.toLowerCase());
+      const updated = setPackagePickupCode(pkg.id, cleared ? null : rawCode);
+      await message.reply(
+        updated.pickup_code
+          ? `🔑 Code de retrait enregistré pour **${updated.name || updated.tracking_id}** (\`#${updated.id}\`) : \`${updated.pickup_code}\` (affiché automatiquement sur les alertes jour J / point relais).`
+          : `🔑 Code de retrait effacé pour **${updated.name || updated.tracking_id}** (\`#${updated.id}\`).`
+      );
       return;
     }
 

@@ -8,12 +8,14 @@ import {
   getUserDefaultPostalCode,
   renamePackage,
   savePackageLiveMessage,
+  setPackagePickupCode,
 } from "../database.js";
 import {
   buildCarrierPickerMessage,
   buildFullHistoryMessage,
   buildPackageListMessage,
   buildPackageMessage,
+  buildPickupCodeModal,
   buildPostalCodeModal,
   buildRenameModal,
 } from "../services/messageBuilder.js";
@@ -21,7 +23,9 @@ import {
   buildCardSafe,
   buildTrackingDataFromDb,
   changePackageCarrier,
+  collectTrackingPackage,
   refreshPackage,
+  registerPackageForUser,
   registerPendingPackage,
   stopTrackingPackage,
 } from "../services/packageService.js";
@@ -94,7 +98,9 @@ async function handleButton(interaction) {
 
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const result = await refreshPackage(pkg);
-    const cardBuffer = await buildCardSafe(result.trackingData, result.pkg.name);
+    const cardBuffer = await buildCardSafe(result.trackingData, result.pkg.name, {
+      pickupCode: result.pkg.pickup_code,
+    });
 
     const updatedPayload = buildPackageMessage(result.pkg, result.trackingData, {
       mode: result.changes.hasChanges ? "update" : "view",
@@ -187,6 +193,63 @@ async function handleButton(interaction) {
     }
 
     await interaction.showModal(buildPostalCodeModal(pkg, pkg.carrier));
+    return;
+  }
+
+  // 5b. Modifier le code de retrait / Chrono Pass
+  if (customId.startsWith("pkg_code:")) {
+    const packageId = Number(customId.split(":")[1]);
+    const pkg = getPackageById(packageId);
+    if (!verifyOwnership(pkg, interaction.user.id)) {
+      await interaction.reply({ content: "❌ Colis introuvable.", flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    await interaction.showModal(buildPickupCodeModal(pkg));
+    return;
+  }
+
+  // 5c. Marquer un colis en point relais comme récupéré
+  if (customId.startsWith("pkg_collected:")) {
+    const packageId = Number(customId.split(":")[1]);
+    const pkg = getPackageById(packageId);
+    if (!verifyOwnership(pkg, interaction.user.id)) {
+      await interaction.reply({ content: "❌ Colis introuvable.", flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    collectTrackingPackage(pkg.id);
+    updateBotPresence(interaction.client);
+    await interaction.reply({
+      content: `✅ **${pkg.name || pkg.tracking_id}** (\`#${pkg.id}\`) marqué comme récupéré et archivé !`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  // 5d. Suivre un colis associé / relais en 1 clic (Chronopost groupé ou Cainiao -> La Poste)
+  if (customId.startsWith("pkg_add_companion:")) {
+    const companionId = customId.split(":")[1];
+    if (!companionId) return;
+
+    await interaction.deferReply();
+    const res = await registerPackageForUser(interaction.user.id, companionId);
+    if (res.outcome === "not_found") {
+      await interaction.editReply(
+        `⏳ Le colis associé \`${companionId}\` n'est pas encore scanné chez le transporteur. Réessaie un peu plus tard ou envoie-le en MP.`
+      );
+      return;
+    }
+    updateBotPresence(interaction.client);
+    const payload = buildPackageMessage(res.pkg, res.trackingData, {
+      mode: res.outcome === "already_tracked" ? "already_tracked" : "added",
+      changes: res.changes || null,
+      cardBuffer: res.cardBuffer,
+    });
+    const sent = await interaction.editReply(payload);
+    if (sent?.id && sent?.channelId && res.pkg?.id) {
+      savePackageLiveMessage(res.pkg.id, sent.channelId, sent.id);
+    }
     return;
   }
 
@@ -286,7 +349,9 @@ async function handleSelectMenu(interaction) {
 
     await interaction.deferReply();
     const trackingData = buildTrackingDataFromDb(pkg);
-    const cardBuffer = await buildCardSafe(trackingData, pkg.name);
+    const cardBuffer = await buildCardSafe(trackingData, pkg.name, {
+      pickupCode: pkg.pickup_code,
+    });
     const payload = buildPackageMessage(pkg, trackingData, { mode: "view", cardBuffer });
 
     const sent = await interaction.editReply(payload);
@@ -361,7 +426,45 @@ async function handleModalSubmit(interaction) {
 
     if (interaction.message?.editable) {
       const trackingData = buildTrackingDataFromDb(updated);
-      const cardBuffer = await buildCardSafe(trackingData, updated.name);
+      const cardBuffer = await buildCardSafe(trackingData, updated.name, {
+        pickupCode: updated.pickup_code,
+      });
+      const payload = buildPackageMessage(updated, trackingData, { mode: "view", cardBuffer });
+      await interaction.message
+        .edit({
+          embeds: payload.embeds,
+          files: payload.files,
+          components: payload.components,
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+
+  // 1b. Saisie du code de retrait / Chrono Pass
+  if (interaction.customId.startsWith("pkg_code_modal:")) {
+    const packageId = Number(interaction.customId.split(":")[1]);
+    const pkg = getPackageById(packageId);
+    if (!verifyOwnership(pkg, interaction.user.id)) {
+      await interaction.reply({ content: "❌ Colis introuvable.", flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const rawCode = interaction.fields.getTextInputValue("pickup_code_input").trim();
+    const updated = setPackagePickupCode(pkg.id, rawCode || null);
+
+    await interaction.reply({
+      content: updated.pickup_code
+        ? `🔑 Code de retrait enregistré pour \`#${updated.id}\` : \`${updated.pickup_code}\`.`
+        : `🔑 Code de retrait effacé pour \`#${updated.id}\`.`,
+      flags: MessageFlags.Ephemeral,
+    });
+
+    if (interaction.message?.editable) {
+      const trackingData = buildTrackingDataFromDb(updated);
+      const cardBuffer = await buildCardSafe(trackingData, updated.name, {
+        pickupCode: updated.pickup_code,
+      });
       const payload = buildPackageMessage(updated, trackingData, { mode: "view", cardBuffer });
       await interaction.message
         .edit({

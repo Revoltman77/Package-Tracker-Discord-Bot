@@ -12,6 +12,7 @@ import { data as suiviCommandData } from "./commands/suivi.js";
 import { handleDirectMessage } from "./handlers/dmHandler.js";
 import { handleInteraction } from "./handlers/interactionHandler.js";
 import { startScheduler, stopScheduler } from "./services/scheduler.js";
+import { startHealthServer, stopHealthServer } from "./services/healthServer.js";
 import { logger } from "./utils/logger.js";
 
 if (!config.token) {
@@ -63,11 +64,12 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   await deploySlashCommands();
   startScheduler(readyClient);
+  startHealthServer(readyClient);
 
   if (config.notifyOnStartup && config.ownerId) {
     try {
       const owner = await readyClient.users.fetch(config.ownerId);
-      await owner.send("🟢 **Package Tracker v2.0.1** est en ligne ! Envoie-moi un numéro de suivi ici quand tu veux.");
+      await owner.send(`🟢 **Package Tracker v${config.version}** est en ligne ! Envoie-moi un numéro de suivi ici quand tu veux.`);
     } catch (err) {
       logger.warn("BOT", "Impossible d'envoyer le message de démarrage au propriétaire", err);
     }
@@ -87,6 +89,7 @@ function shutdown(signal) {
   shuttingDown = true;
   logger.info("BOT", `Arrêt propre (${signal})...`);
   stopScheduler();
+  stopHealthServer();
   try {
     client.destroy();
   } catch {

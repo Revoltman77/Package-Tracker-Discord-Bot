@@ -12,6 +12,102 @@ const CONTENT_RIGHT = INNER_X + INNER_W - 28;
 
 const STAGE_LABELS = ["Prépa", "Pris en charge", "Acheminement", "Livraison", "Livré"];
 
+// Silhouette simplifiée de la France métropolitaine (coordonnées [lon, lat]) pour la mini-carte de trajet
+const FRANCE_OUTLINE_COORDS = [
+  [-1.9, 49.65], [1.6, 50.95], [2.55, 51.08], [4.2, 50.0], [5.85, 49.55],
+  [8.2, 48.95], [7.55, 47.6], [6.1, 46.2], [7.0, 45.1], [7.65, 44.1],
+  [7.4, 43.75], [5.4, 43.25], [3.15, 42.45], [1.7, 42.55], [-0.4, 42.85],
+  [-1.78, 43.36], [-1.25, 45.6], [-2.1, 47.25], [-4.75, 48.4], [-3.5, 48.85],
+  [-1.6, 48.65], [-1.9, 49.65],
+];
+
+function projectFrancePoint(lon, lat, boxX, boxY, boxW, boxH) {
+  const minLon = -5.2;
+  const maxLon = 8.6;
+  const minLat = 42.1;
+  const maxLat = 51.3;
+  const x = boxX + ((lon - minLon) / (maxLon - minLon)) * boxW;
+  const y = boxY + ((maxLat - lat) / (maxLat - minLat)) * boxH;
+  return { x, y };
+}
+
+function renderFranceRouteSvg(route, x, y, width, accentHex, isFinal) {
+  const height = 104;
+  const mapBoxX = x + 14;
+  const mapBoxY = y + 10;
+  const mapBoxW = 108;
+  const mapBoxH = 84;
+  const lines = [];
+
+  // Conteneur de la bande trajet
+  lines.push(
+    `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="12" fill="#1E1F22" stroke="#35373E" stroke-width="1" />`
+  );
+
+  // Silhouette de la France
+  const polyPoints = FRANCE_OUTLINE_COORDS.map(([lon, lat]) => {
+    const p = projectFrancePoint(lon, lat, mapBoxX, mapBoxY, mapBoxW, mapBoxH);
+    return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+  }).join(" ");
+  lines.push(
+    `<polygon points="${polyPoints}" fill="#2B2D31" stroke="#474A54" stroke-width="1.2" stroke-linejoin="round" />`
+  );
+
+  const projected = route.points.map((pt) => ({
+    ...pt,
+    ...projectFrancePoint(pt.lon, pt.lat, mapBoxX, mapBoxY, mapBoxW, mapBoxH),
+  }));
+
+  const routeColor = isFinal ? "#22C55E" : accentHex;
+  if (projected.length >= 2) {
+    const pathD = projected
+      .map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+      .join(" ");
+    lines.push(
+      `<path d="${pathD}" fill="none" stroke="${routeColor}" stroke-width="2.2" stroke-dasharray="4 3" stroke-linecap="round" />`
+    );
+  }
+
+  for (let i = 0; i < projected.length; i++) {
+    const p = projected[i];
+    const isLatest = i === projected.length - 1;
+    if (isLatest) {
+      lines.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="7.5" fill="${routeColor}" fill-opacity="0.25" />`);
+      lines.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4" fill="${routeColor}" />`);
+      lines.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="1.6" fill="#FFFFFF" />`);
+    } else {
+      lines.push(`<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3" fill="#949BA4" />`);
+    }
+  }
+
+  // Colonne texte à droite de la mini-carte
+  const infoX = mapBoxX + mapBoxW + 20;
+  const maxChars = 60;
+  const kmBadge = route.totalKm > 0 ? `  •  ~${route.totalKm} km parcourus` : "";
+  lines.push(
+    `<text x="${infoX}" y="${y + 26}" font-family="Segoe UI, Liberation Sans, DejaVu Sans, Arial, sans-serif" font-size="10.5" font-weight="700" fill="${routeColor}" letter-spacing="0.8">${escapeXml(`PARCOURS EN FRANCE${kmBadge}`)}</text>`
+  );
+
+  const stopsText = projected
+    .map((p) => `${p.city} (${p.postalCode.slice(0, 2)})`)
+    .join("  →  ");
+  const stopLines = wrapLines(stopsText, maxChars, 2);
+  let ty = y + 48;
+  for (const sl of stopLines) {
+    lines.push(
+      `<text x="${infoX}" y="${ty}" font-family="Segoe UI, Liberation Sans, DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#F2F3F5">${escapeXml(sl)}</text>`
+    );
+    ty += 19;
+  }
+
+  const lastPt = projected[projected.length - 1];
+  lines.push(
+    `<text x="${infoX}" y="${y + 88}" font-family="Segoe UI, Liberation Sans, DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8E9297">${escapeXml(`Dernière localisation connue : ${lastPt.city} (${lastPt.postalCode})`)}</text>`
+  );
+
+  return { svg: lines.join("\n"), height };
+}
+
 function wrapLines(text, maxChars, maxLines = 2) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return [];
@@ -45,7 +141,7 @@ function wrapLines(text, maxChars, maxLines = 2) {
  * Génère une carte PNG moderne en dark-mode (style Discord) avec barre de progression,
  * chronologie sans aucun chevauchement, lieux, commentaires et encarts livraison/point relais.
  */
-export async function generateTrackingCard(trackingData, packageName = null) {
+export async function generateTrackingCard(trackingData, packageName = null, { route = null, pickupCode = null } = {}) {
   const carrierMeta = getCarrierMeta(trackingData.carrier, trackingData.carrierLabel);
   const catMeta = CATEGORY_META[trackingData.category] || CATEGORY_META.in_transit;
 
@@ -86,6 +182,13 @@ export async function generateTrackingCard(trackingData, packageName = null) {
   // Bloc barre de progression
   const progressY = cursorY + 6;
   cursorY = progressY + 52;
+
+  // Mini-carte du parcours en France (si au moins 1 étape géolocalisée)
+  const hasRouteMap = Boolean(route && Array.isArray(route.points) && route.points.length >= 1);
+  const routeMapY = cursorY + 2;
+  if (hasRouteMap) {
+    cursorY = routeMapY + 114;
+  }
 
   // Séparateur
   const sep1Y = cursorY + 4;
@@ -150,6 +253,14 @@ export async function generateTrackingCard(trackingData, packageName = null) {
       title: "POINT DE RETRAIT",
       value: truncate(trackingData.pickupPoint, 74),
       accent: "#A855F7",
+    });
+  }
+
+  if (pickupCode) {
+    infoCards.push({
+      title: "CODE DE RETRAIT / CHRONO PASS",
+      value: truncate(pickupCode, 60),
+      accent: "#F59E0B",
     });
   }
 
@@ -244,6 +355,19 @@ export async function generateTrackingCard(trackingData, packageName = null) {
     svg.push(
       `<text x="${(sx + segW / 2).toFixed(1)}" y="${progressY + 25}" font-family="Segoe UI, Liberation Sans, DejaVu Sans, Arial, sans-serif" font-size="10.5" font-weight="${filled ? "600" : "400"}" fill="${filled ? "#DBDEE1" : "#6D727B"}" text-anchor="middle">${escapeXml(lbl)}</text>`
     );
+  }
+
+  // Mini-carte du parcours en France
+  if (hasRouteMap) {
+    const rendered = renderFranceRouteSvg(
+      route,
+      CONTENT_LEFT,
+      routeMapY,
+      totalBarW,
+      carrierMeta.accentHex,
+      Boolean(trackingData.isFinal)
+    );
+    svg.push(rendered.svg);
   }
 
   // Séparateur

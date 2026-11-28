@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ROOT_DIR } from "../src/config.js";
+import {
+  buildGoogleMapsDirectionsUrl,
+  isInQuietHours,
+  parseQuietHours,
+  ROOT_DIR,
+} from "../src/config.js";
 import {
   classifyTrackingNumber,
   extractTrackingRequestsFromText,
@@ -14,16 +19,44 @@ import { generateTrackingCard } from "../src/services/cardGenerator.js";
 import {
   buildCarrierPickerMessage,
   buildHelpEmbed,
+  buildMorningBriefMessage,
   buildNotFoundMessage,
   buildPackageListMessage,
   buildPackageMessage,
+  buildPickupCodeModal,
+  buildPickupReminderMessage,
   buildPostalCodeModal,
+  buildStalePackageMessage,
 } from "../src/services/messageBuilder.js";
 import { resolveCarrierAlias } from "../src/services/packageService.js";
 import {
   getPackageCheckIntervalMinutes,
   isPackageDueForCheck,
 } from "../src/services/scheduler.js";
+import {
+  buildRouteForTracking,
+  extractFrenchPostalCodesFromEvents,
+} from "../src/services/geoService.js";
+import {
+  extractTextFromRawEmail,
+  extractTrackingFromEmail,
+} from "../src/services/emailWatcher.js";
+import {
+  buildWebhookEventPayload,
+  dispatchExternalAlerts,
+  sendHomeAssistantEvent,
+  sendWebhookAlert,
+  signWebhookPayload,
+  syncHomeAssistantSensor,
+  testExternalChannels,
+} from "../src/services/notifications.js";
+import { buildPackagesCsv, buildStatsEmbed, computeUserStats } from "../src/services/statsService.js";
+import {
+  buildHealthEmbed,
+  buildHomelabSummaryPayload,
+  getHealthSnapshot,
+  renderStatusBadgeSvg,
+} from "../src/services/healthServer.js";
 import { getDb } from "../src/database.js";
 
 console.log("=== 1. Test extraction DM (texte libre, noms, code postal, URLs, anti-faux-positifs) ===");
@@ -296,6 +329,280 @@ for (const ext of ["", "-shm", "-wal"]) {
   if (existsSync(f)) rmSync(f, { force: true });
 }
 console.log("  ✓ SQLite v2 + user_settings OK");
+
+console.log("=== 7. Test v2.1 : Heures silencieuses, géocodage France, carte PNG trajet & code retrait ===");
+const qh = parseQuietHours("23:00-07:00");
+assert.ok(qh !== null);
+assert.equal(isInQuietHours(qh, new Date("2026-06-11T01:30:00+02:00"), "Europe/Paris"), true);
+assert.equal(isInQuietHours(qh, new Date("2026-06-11T14:00:00+02:00"), "Europe/Paris"), false);
+assert.equal(
+  getPackageCheckIntervalMinutes(
+    { last_category: "in_transit" },
+    { checkIntervalMinutes: 10, deliveryCheckIntervalMinutes: 4, nightCheckIntervalMinutes: 30, quietHours: qh, timezone: "Europe/Paris" },
+    new Date("2026-06-11T02:00:00+02:00")
+  ),
+  30
+);
+
+const routeEvents = [
+  { date: "2026-06-11T08:00:00+02:00", location: "DIJON CHRONOPOST (21000)", label: "En cours de livraison" },
+  { date: "2026-06-10T18:00:00+02:00", location: "CORBAS CHRONOPOST (69150)", label: "Tri effectué" },
+];
+const extractedCps = extractFrenchPostalCodesFromEvents(routeEvents);
+assert.deepEqual(
+  extractedCps.map((s) => s.postalCode),
+  ["69150", "21000"]
+);
+const route = await buildRouteForTracking({ events: routeEvents }, { allowNetwork: false });
+assert.ok(route && route.points.length === 2);
+assert.ok(route.totalKm > 140 && route.totalKm < 220);
+
+const routePng = await generateTrackingCard(outForDeliveryData, "Colis Route France", {
+  route,
+  pickupCode: "4829",
+});
+assert.ok(Buffer.isBuffer(routePng) && routePng.length > 5000);
+assert.ok(buildGoogleMapsDirectionsUrl("10 Rue de Rivoli 75001 Paris").includes("google.com/maps"));
+
+const pickupReadyPkg = {
+  ...fakePrevPkg,
+  pickup_code: "4829",
+  last_category: "pickup_ready",
+  last_pickup_point: "RELAIS EXEMPLE - 10 RUE DE RIVOLI - 75001 PARIS",
+};
+const pickupReadyData = {
+  ...mockTrackingData,
+  category: "pickup_ready",
+  isFinal: false,
+  meta: { ...mockTrackingData.meta, companionParcel: "XY987654321FR" },
+};
+const pickupMsg = buildPackageMessage(pickupReadyPkg, pickupReadyData, { mode: "view" });
+assert.equal(pickupMsg.components.length, 3);
+assert.ok(pickupMsg.components[1].components.some((b) => b.data.label === "Itinéraire"));
+assert.ok(pickupMsg.components[1].components.some((b) => b.data.label?.includes("4829")));
+assert.ok(pickupMsg.components[2].components.some((b) => b.data.label === "Colis récupéré"));
+assert.ok(pickupMsg.components[2].components.some((b) => b.data.custom_id === "pkg_add_companion:XY987654321FR"));
+assert.ok(buildPickupCodeModal(pickupReadyPkg).data.custom_id === "pkg_code_modal:1");
+assert.ok(buildMorningBriefMessage([pickupReadyPkg]).embeds.length === 1);
+assert.ok(buildPickupReminderMessage(pickupReadyPkg, 3).components[0].components.length >= 2);
+assert.ok(buildStalePackageMessage(fakePrevPkg, 5).embeds.length === 1);
+console.log(`  ✓ Heures silencieuses, trajet France (${route.totalKm} km), PNG (${routePng.length} o), boutons v2.1 OK`);
+
+console.log("=== 8. Test v2.1 : Parseur e-mail IMAP (Gmail/Outlook/etc.), notifications externes, stats & santé ===");
+const rawMime = [
+  "Content-Type: multipart/alternative; boundary=\"BOUND123\"",
+  "",
+  "--BOUND123",
+  "Content-Type: text/plain; charset=utf-8",
+  "Content-Transfer-Encoding: quoted-printable",
+  "",
+  "Bonjour, votre colis exp=C3=A9di=C3=A9 par Boutique Exemple est en route !",
+  "Num=C3=A9ro de suivi Chronopost : XY123456789FR",
+  "Votre code Chrono Pass : 7391",
+  "--BOUND123",
+  "Content-Type: text/html; charset=utf-8",
+  "",
+  "<p>Suivez votre colis <a href=\"https://www.chronopost.fr/tracking-no-cms/suivi-page?langue=fr&amp;listeNumerosLT=XY123456789FR\">ici</a></p>",
+  "--BOUND123--",
+].join("\r\n");
+const decodedMime = extractTextFromRawEmail(rawMime);
+assert.ok(decodedMime.text.includes("expédié"));
+const parsedMail = extractTrackingFromEmail({
+  subject: "Votre commande Boutique Exemple a été expédiée",
+  fromName: "Boutique Exemple",
+  fromAddress: "commandes@boutique-exemple.fr",
+  text: decodedMime.text,
+  html: decodedMime.html,
+});
+assert.equal(parsedMail.isShippingEmail, true);
+assert.equal(parsedMail.trackingIds.length, 1);
+assert.equal(parsedMail.trackingIds[0].trackingId, "XY123456789FR");
+assert.equal(parsedMail.pickupCode, "7391");
+assert.equal(parsedMail.suggestedName, "Boutique Exemple");
+
+const nonShippingMail = extractTrackingFromEmail({
+  subject: "Votre relevé mensuel",
+  fromName: "Banque",
+  fromAddress: "info@banque.fr",
+  text: "Votre facture n°1234567890 est disponible.",
+});
+assert.equal(nonShippingMail.isShippingEmail, false);
+assert.equal(nonShippingMail.trackingIds.length, 0);
+
+// Test notifications externes (SMS Free + ntfy mockés)
+const sentCalls = [];
+const mockFetch = async (url, opts) => {
+  sentCalls.push({ url, opts });
+  return { ok: true, status: 200 };
+};
+const alertRes = await dispatchExternalAlerts(
+  {
+    pkg: pickupReadyPkg,
+    trackingData: outForDeliveryData,
+    changes: diffOut,
+    eventKind: "update",
+  },
+  {
+    cfg: {
+      timezone: "Europe/Paris",
+      quietHours: null,
+      notifications: {
+        criticalOnly: true,
+        freeMobileRecipients: [{ name: "moi", user: "1234", pass: "secret" }],
+        ntfyServer: "https://ntfy.sh",
+        ntfyTopic: "test-topic",
+        ntfyToken: "",
+      },
+    },
+    fetchFn: mockFetch,
+  }
+);
+assert.equal(alertRes.skipped, false);
+assert.equal(alertRes.sms.ok, true);
+assert.equal(alertRes.ntfy.ok, true);
+assert.equal(sentCalls.length, 2);
+assert.ok(sentCalls[0].url.includes("smsapi.free-mobile.fr"));
+assert.ok(sentCalls[1].opts.body.includes("4829"));
+
+// Test statistiques + santé
+const mockStatsRows = [
+  {
+    id: 1,
+    tracking_id: "XY123456789FR",
+    carrier: "chronopost",
+    carrier_label: "Chronopost",
+    name: "Clavier",
+    status: "delivered",
+    last_category: "delivered",
+    source: "email",
+    first_event_date: "2026-06-10T10:00:00Z",
+    delivered_at: "2026-06-11T10:00:00Z",
+    created_at: "2026-06-10T10:00:00",
+  },
+  {
+    id: 2,
+    tracking_id: "6A12345678901",
+    carrier: "colissimo",
+    carrier_label: "Colissimo",
+    name: "Écran",
+    status: "delivered",
+    last_category: "delivered",
+    source: "manual",
+    first_event_date: "2026-06-01T10:00:00Z",
+    delivered_at: "2026-06-04T10:00:00Z",
+    created_at: "2026-06-01T10:00:00",
+  },
+];
+const computedStats = computeUserStats("111", mockStatsRows);
+assert.equal(computedStats.total, 2);
+assert.equal(computedStats.delivered, 2);
+assert.equal(computedStats.emailImported, 1);
+assert.equal(Math.round(computedStats.avgDeliveryHours), 48);
+assert.ok(buildStatsEmbed(computedStats).data.title.includes("Statistiques"));
+assert.equal(getHealthSnapshot(null).version, "2.1.0");
+assert.ok(buildHealthEmbed(null).data.title.includes("2.1.0"));
+console.log("  ✓ E-mails IMAP, SMS Free + ntfy, statistiques et santé OK");
+
+console.log("=== 9. Test v2.1 : Webhooks HMAC, Home Assistant, API Homelab, Badges SVG & Export CSV ===");
+const whCalls = [];
+const mockWhFetch = async (url, opts) => {
+  whCalls.push({ url, opts });
+  return { ok: true, status: 200 };
+};
+const whPayload = buildWebhookEventPayload({
+  pkg: pickupReadyPkg,
+  trackingData: outForDeliveryData,
+  changes: diffOut,
+  eventKind: "update",
+  title: "🚚 Livraison aujourd'hui",
+  lines: ["En cours de livraison", "Code retrait : 4829"],
+});
+assert.equal(whPayload.event, "out_for_delivery");
+assert.equal(whPayload.package.pickupCode, "4829");
+assert.ok(whPayload.package.liveMapUrl.includes("chronopost.fr"));
+
+const whRes = await sendWebhookAlert(whPayload, {
+  cfg: {
+    notifications: {
+      webhookUrls: [
+        "https://homelab.local/webhook/colis",
+        "https://discord.com/api/webhooks/123456/abcdef",
+      ],
+      webhookSecret: "mon-secret-hmac",
+    },
+  },
+  fetchFn: mockWhFetch,
+});
+assert.equal(whRes.ok, true);
+assert.equal(whCalls.length, 2);
+// 1er appel : générique avec signature HMAC-SHA256
+const expectedSig = signWebhookPayload(whCalls[0].opts.body, "mon-secret-hmac");
+assert.equal(whCalls[0].opts.headers["X-PackageTracker-Signature"], expectedSig);
+assert.equal(whCalls[0].opts.headers["X-PackageTracker-Event"], "out_for_delivery");
+// 2e appel : Discord Webhook auto-embed
+const discordWhBody = JSON.parse(whCalls[1].opts.body);
+assert.equal(discordWhBody.embeds.length, 1);
+assert.ok(discordWhBody.embeds[0].fields.some((f) => f.value.includes("4829")));
+
+// Test Home Assistant (event + notify + sensor)
+const haCalls = [];
+const mockHaFetch = async (url, opts) => {
+  haCalls.push({ url, opts });
+  return { ok: true, status: 200 };
+};
+const haCfg = {
+  notifications: {
+    homeAssistant: {
+      url: "http://homeassistant.local:8123",
+      token: "ha-token-123",
+      notifyService: "notify.mobile_app_tel",
+      entityId: "sensor.package_tracker",
+    },
+  },
+};
+const haEvtRes = await sendHomeAssistantEvent(whPayload, { cfg: haCfg, fetchFn: mockHaFetch });
+const haSensorRes = await syncHomeAssistantSensor({
+  cfg: haCfg,
+  fetchFn: mockHaFetch,
+  activePackages: [pickupReadyPkg],
+});
+assert.equal(haEvtRes.ok, true);
+assert.equal(haSensorRes.ok, true);
+assert.ok(haCalls.some((c) => c.url.endsWith("/api/events/package_tracker_update")));
+assert.ok(haCalls.some((c) => c.url.endsWith("/api/services/notify/mobile_app_tel")));
+assert.ok(haCalls.some((c) => c.url.endsWith("/api/states/sensor.package_tracker")));
+
+// Test /suivi tester
+const testChanRes = await testExternalChannels("all", {
+  cfg: {
+    timezone: "Europe/Paris",
+    quietHours: null,
+    notifications: {
+      freeMobileRecipients: [],
+      ntfyTopic: "",
+      webhookUrls: ["https://homelab.local/test"],
+      webhookSecret: "",
+      homeAssistant: haCfg.notifications.homeAssistant,
+    },
+  },
+  fetchFn: mockHaFetch,
+});
+assert.equal(testChanRes.webhook.ok, true);
+assert.equal(testChanRes.homeAssistant.ok, true);
+assert.equal(testChanRes.sms.skipped, true);
+
+// Test API Homelab summary + SVG badge + CSV Excel FR
+const homelabSummary = buildHomelabSummaryPayload([pickupReadyPkg]);
+assert.equal(homelabSummary.active_count, 1);
+assert.equal(homelabSummary.pickup_ready_count, 1);
+const badgeSvg = renderStatusBadgeSvg("Colis suivis", "2 (1 jour J)", "#38BDF8");
+assert.ok(badgeSvg.startsWith("<svg") && badgeSvg.includes("Colis suivis"));
+
+const csvBuf = buildPackagesCsv("111", mockStatsRows);
+const csvStr = csvBuf.toString("utf-8");
+assert.ok(csvStr.startsWith("\uFEFFID;Numéro de suivi"));
+assert.ok(csvStr.includes("XY123456789FR") && csvStr.includes("1,0"));
+console.log("  ✓ Webhooks HMAC/Discord, Home Assistant, Homelab API, Badges SVG & Export CSV OK");
 
 // Optionnel : test live si LIVE_TRACKING_ID est fourni par le développeur
 if (process.env.LIVE_TRACKING_ID) {

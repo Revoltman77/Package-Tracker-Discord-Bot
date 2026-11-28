@@ -8,10 +8,53 @@
   "restrictToAllowedUsers": true,
   "checkIntervalMinutes": 10,
   "deliveryCheckIntervalMinutes": 4,
+  "nightCheckIntervalMinutes": 30,
+  "quietHours": "",
+  "morningBriefHour": 8,
+  "pickupReminderDays": [3, 6],
+  "stalePackageDays": 5,
+  "enableRouteMap": true,
   "editLiveMessage": false,
   "defaultPostalCode": "",
+  "discordChannelId": "",
   "notifyOnStartup": false,
+  "healthPort": 0,
+  "apiToken": "",
   "logLevel": "INFO",
+  "notifications": {
+    "criticalOnly": true
+  },
+  "webhook": {
+    "url": "",
+    "secret": ""
+  },
+  "homeAssistant": {
+    "url": "",
+    "token": "",
+    "notifyService": "",
+    "entityId": "sensor.package_tracker"
+  },
+  "freeMobile": {
+    "user": "",
+    "pass": ""
+  },
+  "ntfy": {
+    "server": "https://ntfy.sh",
+    "topic": "",
+    "token": ""
+  },
+  "imap": {
+    "enabled": false,
+    "host": "",
+    "port": 993,
+    "secure": true,
+    "user": "",
+    "pass": "",
+    "mailbox": "INBOX",
+    "checkIntervalMinutes": 10,
+    "lookbackDays": 3,
+    "markSeen": false
+  },
   "apis": {
     "laposteApiKey": "",
     "dhlApiKey": "",

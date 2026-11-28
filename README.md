@@ -27,7 +27,11 @@
   - la livraison finale (embed vert + archivage automatique)
   - édition sur place optionnelle du message MP (`EDIT_LIVE_MESSAGE=true`) pour les mises à jour intermédiaires
 - **Suivi jour J enrichi Chronopost** — Dès qu'un colis Chronopost passe *En cours de livraison*, la carte PNG affiche un encart dédié (mode de livraison, Chrono Pass sécurisé, créneau si annoncé) et un bouton **`📍 Localiser le camion`** ouvre directement la carte live Chronopost en 1 clic.
-- **Cartes visuelles PNG dark-mode** — Générées côté serveur (`sharp` + SVG) dans le thème sombre de Discord avec barre de progression, chronologie complète, lieux, commentaires et encarts *Livré le* / *Point de retrait*.
+- **Cartes visuelles PNG dark-mode + mini-carte du trajet France** — Générées côté serveur (`sharp` + SVG) avec barre de progression, **mini-carte vectorielle du parcours entre agences françaises** (via l'API publique gratuite `geo.api.gouv.fr` mise en cache dans SQLite + distance en km), chronologie complète, lieux, commentaires et encarts *Livraison jour J* / *Point de retrait* / *Code retrait*.
+- **Code de retrait / Chrono Pass & point relais ultra-pratique** — Enregistre ton code PIN Chrono Pass ou casier (`code #1 4829` ou bouton **`🔑 Code retrait`**), ouvre l'itinéraire Google Maps en 1 clic (**`🧭 Itinéraire`**), reçois des **rappels automatiques à J+3 et J+6** avant retour expéditeur, et archive en 1 clic (**`✅ Colis récupéré`**).
+- **Auto-import par e-mail (IMAP lecture seule)** — Compatible **Gmail** (via mot de passe d'application), **Outlook / Hotmail**, **Yahoo**, **iCloud**, **Orange**, **Free**, **SFR**, **La Poste**, **Infomaniak**… Détecte automatiquement les numéros de suivi, les noms de marchands et même les codes Chrono Pass dans tes e-mails de confirmation **sans marquer tes e-mails comme lus**.
+- **Briefing matinal, heures silencieuses & alertes multi-canaux** — Briefing synthétique à 8h, mode nuit (`QUIET_HOURS=23:00-07:00`) qui met en attente les scans nocturnes jusqu'au matin, alerte *colis bloqué* après 5 jours sans mouvement, plus alertes externes optionnelles **SMS Free Mobile** et **ntfy.sh**.
+- **Statistiques, export CSV, colis associés & écosystème Homelab / Home Assistant** — `/suivi stats`, `/suivi exporter` (CSV Excel FR), `/suivi tester` (valide tous les canaux en 1 clic), **Webhooks signés HMAC-SHA256** (n8n, Make, Node-RED, Discord), **intégration native Home Assistant** (capteur auto `sensor.package_tracker` + événement `package_tracker_update` + `notify.*`), **API HTTP REST** (dont `POST /api/packages` pour Raccourcis iOS / Tasker) et **badges SVG dynamiques** pour Homepage / Homarr / Dashy.
 - **Correction manuelle du transporteur** — Si l'auto-détection se trompe (ou pour forcer un transporteur précis), un bouton **`🚚 Transporteur`** sous chaque colis permet de changer de transporteur en 1 clic et de verrouiller ce choix.
 - **Support Colis Privé sans clé API** — Gestion du code postal par défaut (`cp 75001`) ou à la volée (`Q12345678901 75001 Mon colis`).
 - **Base de données SQLite embarquée** — Aucun serveur de base de données externe requis (`node:sqlite` natif de Node.js), persistance prête pour Docker / Dokploy.
@@ -81,9 +85,16 @@ Raccourcis texte disponibles en MP :
 | `refresh` | Vérifier immédiatement tous les colis actifs |
 | `archives` | Consulter les colis livrés / archivés |
 | `cp <code postal>` | Enregistrer ton code postal par défaut (pour Colis Privé) |
+| `code <#id\|numéro> <code\|off>` | Enregistrer ou effacer un code retrait / Chrono Pass |
 | `transporteur <#id\|numéro> <nom>` | Changer le transporteur d'un colis (ex : `transporteur #2 chronopost`) |
 | `renommer <#id\|numéro> <nom>` | Renommer un colis suivi |
 | `stop <#id\|numéro>` | Arrêter le suivi d'un colis |
+| `stats` | Voir tes statistiques et délais moyens par transporteur |
+| `brief` | Afficher immédiatement le briefing synthétique de tes colis actifs |
+| `emails` | Forcer une synchronisation IMAP immédiate |
+| `tester [canal]` | Tester Webhook, Home Assistant, SMS Free & ntfy avec latence |
+| `export` | Télécharger l'historique complet en CSV (compatible Excel FR) |
+| `sante` | Santé du bot, canaux actifs, IMAP et taille SQLite |
 | `aide` | Afficher le récapitulatif des commandes |
 
 ### Boutons interactifs sous chaque colis
@@ -92,23 +103,27 @@ Raccourcis texte disponibles en MP :
 - `📜 Historique` — Affiche toutes les étapes détaillées (dates, lieux, codes, commentaires)
 - `✏️ Renommer` — Ouvre une fenêtre pour nommer / renommer le colis
 - `🚚 Transporteur` — Ouvre un menu pour changer et verrouiller le transporteur
-- `📮 Code postal` — Modifie le code postal associé (affiché pour Colis Privé)
+- `🔑 Code retrait` — Ouvre une fenêtre pour enregistrer/modifier un code Chrono Pass ou locker
 - `🔗 Suivi en ligne` / `📍 Localiser le camion` — Ouvre la page officielle du transporteur (et directement la carte du camion Chronopost le jour de la livraison)
+- `🧭 Itinéraire` — Ouvre l'adresse du point relais dans Google Maps (quand un point de retrait est détecté)
+- `✅ Colis récupéré` — Marque un colis disponible en point relais comme récupéré et l'archive en 1 clic
+- `➕ Suivre <id>` — Ajoute en 1 clic un colis associé / relais détecté (Chronopost groupé ou Cainiao → La Poste)
+- `📮 Code postal` — Modifie le code postal associé (affiché pour Colis Privé)
 - `🗑️ Arrêter` — Archive le colis et stoppe les notifications
 
 ### Commandes slash (`/suivi`)
 
 Utilisables en MP comme sur un serveur :
 - `/suivi ajouter numero:<id> [nom] [transporteur] [codepostal]`
-- `/suivi liste`
+- `/suivi liste` · `/suivi briefing`
 - `/suivi verifier numero:<id> [codepostal]`
-- `/suivi actualiser`
+- `/suivi actualiser` · `/suivi emails`
+- `/suivi code colis:<id|numéro> [valeur]`
 - `/suivi transporteur colis:<id|numéro> transporteur:<choix> [codepostal]`
 - `/suivi codepostal [code]`
 - `/suivi renommer colis:<id|numéro> nom:<nouveau nom>`
 - `/suivi supprimer colis:<id|numéro>`
-- `/suivi archives`
-- `/suivi aide`
+- `/suivi archives` · `/suivi stats` · `/suivi exporter` · `/suivi tester` · `/suivi sante` · `/suivi aide`
 
 ---
 
@@ -182,7 +197,105 @@ Toutes les options de `config.json` peuvent être configurées via variables d'e
 | `RESTRICT_TO_ALLOWED_USERS` | ❌ | `true` | Mettre `false` pour autoriser n'importe quel utilisateur |
 | `CHECK_INTERVAL_MINUTES` | ❌ | `10` | Fréquence de vérification des colis en minutes (min. `2`) |
 | `DELIVERY_CHECK_INTERVAL_MINUTES` | ❌ | `4` | Fréquence accélérée le jour J quand le colis est *En cours de livraison* (min. `2`) |
-| `EDIT_LIVE_MESSAGE` | ❌ | `false` | Mettre `true` pour éditer le dernier message MP sur place lors des mises à jour intermédiaires (les alertes clés envoient toujours un nouveau MP) |
+| `NIGHT_CHECK_INTERVAL_MINUTES` | ❌ | `30` | Fréquence ralentie pendant `QUIET_HOURS` (hors colis en livraison) |
+| `QUIET_HOURS` | ❌ | `""` | Heures silencieuses (ex : `23:00-07:00`) : diffère les notifications nocturnes jusqu'au matin |
+| `MORNING_BRIEF_HOUR` | ❌ | `8` | Heure locale du briefing matinal (`0`-`23`, ou `off`) |
+| `PICKUP_REMINDER_DAYS` | ❌ | `3,6` | Rappels auto en point relais à J+3 et J+6 (`off` pour désactiver) |
+| `STALE_PACKAGE_DAYS` | ❌ | `5` | Alerte si aucun nouveau scan pendant X jours (`0` pour désactiver) |
+| `ENABLE_ROUTE_MAP` | ❌ | `true` | Affiche la mini-carte du trajet France sur les cartes PNG |
+| `EDIT_LIVE_MESSAGE` | ❌ | `false` | Édite le dernier message MP sur place pour les mises à jour intermédiaires |
+| `HEALTH_PORT` | ❌ | `0` | Port HTTP de l'API Homelab, Badges SVG & `/health` (`0` = off, ex : `3080`) |
+| `API_TOKEN` | ❌ | `""` | Token Bearer pour `/api/*` (requis pour `POST /api/packages`) |
+| `DISCORD_CHANNEL_ID` | ❌ | `""` | Salon Discord optionnel pour dupliquer les alertes (sans exposer les codes retrait privés) |
+| `WEBHOOK_URL` / `WEBHOOK_SECRET` | ❌ | `""` | Un ou plusieurs webhooks (Discord auto-embed, n8n, Make, Home Assistant) + signature HMAC-SHA256 |
+| `HOME_ASSISTANT_URL` / `HOME_ASSISTANT_TOKEN` | ❌ | `""` | Intégration native HA (capteur `sensor.package_tracker`, événement `package_tracker_update`, `HOME_ASSISTANT_NOTIFY_SERVICE`) |
+| `FREE_MOBILE_USER` / `FREE_MOBILE_PASS` | ❌ | `""` | Alertes SMS Free Mobile (ou `FREE_MOBILE_RECIPIENTS=moi:user:pass,...`) |
+| `NTFY_SERVER` / `NTFY_TOPIC` / `NTFY_TOKEN` | ❌ | `""` | Notifications push ntfy.sh (serveur public ou privé) |
+| `EXTERNAL_ALERTS_CRITICAL_ONLY` | ❌ | `true` | Limite SMS/ntfy aux événements clés (livraison jour J, relais, incident, livré, rappels) |
+| `IMAP_ENABLED` / `IMAP_USER` / `IMAP_PASS` | ❌ | `false` | Auto-import des colis par e-mail (voir guide Gmail / Outlook ci-dessous) |
+| `IMAP_HOST` / `IMAP_MAILBOX` | ❌ | auto / `INBOX` | Hôte IMAP auto-détecté pour Gmail, Outlook, Yahoo, iCloud, Orange, Free, SFR, La Poste, Infomaniak |
+
+---
+
+## 📧 Configuration de l'auto-import par e-mail (Gmail, Outlook, Yahoo, Orange, Free…)
+
+Le bot se connecte en **IMAP lecture seule** (`IMAP_MARK_SEEN=false` : il ne marque jamais vos e-mails comme lus) et détecte automatiquement les numéros de suivi, les noms de marchands et même les codes Chrono Pass dans vos confirmations d'expédition.
+
+### Avec Gmail (recommandé : créer un libellé `Colis`)
+1. Active la **Validation en deux étapes** sur ton compte Google.
+2. Va dans **Compte Google → Sécurité → Mots de passe des applications** ([myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)) et génère un mot de passe d'application de 16 caractères dédié au bot *(n'utilise jamais ton mot de passe Gmail principal)*.
+3. Renseigne dans `.env` (ou Dokploy Environment) :
+   ```env
+   IMAP_ENABLED=true
+   IMAP_USER=ton.adresse@gmail.com
+   IMAP_PASS=xxxx xxxx xxxx xxxx
+   # Optionnel : surveiller uniquement un libellé Gmail (ou laisser INBOX)
+   IMAP_MAILBOX=INBOX
+   ```
+   *(L'hôte `imap.gmail.com` et le port `993` sont détectés automatiquement !)*
+
+### Autres fournisseurs supportés automatiquement
+| Fournisseur | Hôte auto-détecté | Remarque |
+| :--- | :--- | :--- |
+| **Gmail** | `imap.gmail.com` | Mot de passe d'application Google requis |
+| **iCloud** | `imap.mail.me.com` | Mot de passe d'application Apple requis |
+| **Yahoo** | `imap.mail.yahoo.com` | Mot de passe d'application Yahoo requis |
+| **Orange / Free / SFR / La Poste / Infomaniak** | Auto-détecté | Activer l'accès IMAP dans les paramètres webmail |
+| **Autres (OVH, Proton Bridge, domaine perso…)** | Définir `IMAP_HOST` | Port `993` (`IMAP_SECURE=true`) ou port personnalisé |
+
+---
+
+## 🏠 Intégration Homelab, Webhooks & Home Assistant
+
+### 1. Home Assistant (Mode natif — zéro YAML requis pour le capteur !)
+Renseigne simplement dans `.env` / Dokploy :
+```env
+HOME_ASSISTANT_URL=http://homeassistant.local:8123
+HOME_ASSISTANT_TOKEN=votre_jeton_acces_longue_duree
+# Optionnel : notifier directement un appareil HA
+HOME_ASSISTANT_NOTIFY_SERVICE=notify.mobile_app_mon_telephone
+```
+Le bot crée et met à jour automatiquement **`sensor.package_tracker`** (nombre de colis actifs, liste des colis du jour J et en point relais) **et** déclenche l'événement natif **`package_tracker_update`** à chaque mouvement — parfait pour une automatisation TTS (Google Home / Alexa) ou flash LED :
+
+```yaml
+automation:
+  - alias: "Annonce livraison colis du jour"
+    trigger:
+      - platform: event
+        event_type: package_tracker_update
+        event_data:
+          event: out_for_delivery
+    action:
+      - service: tts.speak
+        data:
+          message: "Ton colis {{ trigger.event.data.package.name or trigger.event.data.package.carrierLabel }} est en cours de livraison aujourd'hui !"
+```
+
+### 2. Webhooks universels (Discord, n8n, Make, Node-RED…)
+Configure `WEBHOOK_URL` (plusieurs URLs possibles séparées par virgules) et optionnellement `WEBHOOK_SECRET` :
+- **Webhook Discord** (`discord.com/api/webhooks/...`) : envoyé automatiquement en embed riche !
+- **Autres URLs** : `POST` JSON structuré avec en-têtes `X-PackageTracker-Event` et `X-PackageTracker-Signature: sha256=<hmac>`.
+- Valide ta configuration en 1 seconde avec **`/suivi tester`**.
+
+### 3. API HTTP Homelab & Badges SVG (`HEALTH_PORT=3080`)
+| Endpoint | Auth | Usage |
+| :--- | :---: | :--- |
+| `GET /health` | Public | Healthcheck JSON pour **Uptime Kuma** / **Dokploy** |
+| `GET /api/summary` | `API_TOKEN`* | Résumé plat prêt pour **Home Assistant REST Sensor** / dashboards |
+| `GET /api/packages` | `API_TOKEN`* | Liste des colis actifs (`?status=all` ou `?status=delivered`) |
+| `GET /api/packages/:id` | `API_TOKEN`* | Détail complet + historique d'un colis |
+| `GET /api/stats` | `API_TOKEN`* | Statistiques & délais moyens transporteurs (Grafana / Homepage) |
+| `POST /api/packages` | **`API_TOKEN` requis** | Ajouter un colis depuis **Raccourcis Apple (iOS)**, **Tasker**, **n8n** ou **Home Assistant** |
+| `GET /badge/active.svg` | Public | Badge SVG dynamique (`Colis suivis \| 2 (1 jour J)`) pour **Homepage / Homarr / Dashy** |
+| `GET /badge/<REF>.svg` | Public | Badge SVG dynamique pour un colis précis |
+
+Exemple d'ajout à distance (Raccourci iOS / `curl` / n8n) :
+```bash
+curl -X POST http://mon-homelab:3080/api/packages \
+  -H "Authorization: Bearer MON_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"trackingId":"XY123456789FR","name":"Clavier","pickupCode":"4829"}'
+```
 | `DEFAULT_POSTAL_CODE` | ❌ | `""` | Code postal par défaut pour Colis Privé (modifiable aussi en MP via `cp`) |
 | `NOTIFY_ON_STARTUP` | ❌ | `false` | Envoyer un MP au propriétaire à chaque démarrage du bot |
 | `LOG_LEVEL` | ❌ | `INFO` | Niveau de logs : `DEBUG`, `INFO`, `WARN`, `ERROR` |

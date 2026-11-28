@@ -1,13 +1,31 @@
-import { ActivityType } from "discord.js";
-import { config, getCarrierMeta } from "../config.js";
+import { ActivityType, EmbedBuilder } from "discord.js";
+import { config, getCarrierMeta, getLocalTimeParts, isInQuietHours } from "../config.js";
 import {
+  consumeDeferredNotifications,
   countAllActivePackages,
   getAllActivePackages,
+  getBotState,
   getPackageById,
+  markPickupReminderSent,
+  markStaleAlerted,
+  queueDeferredNotification,
   savePackageLiveMessage,
+  setBotState,
 } from "../database.js";
-import { buildCardSafe, refreshPackage } from "./packageService.js";
-import { buildPackageMessage } from "./messageBuilder.js";
+import {
+  buildCardSafe,
+  refreshPackage,
+  registerPackageForUser,
+  registerPendingPackage,
+} from "./packageService.js";
+import {
+  buildMorningBriefMessage,
+  buildPackageMessage,
+  buildPickupReminderMessage,
+  buildStalePackageMessage,
+} from "./messageBuilder.js";
+import { dispatchExternalAlerts, syncHomeAssistantSensor } from "./notifications.js";
+import { pollImapForPackages } from "./emailWatcher.js";
 import { logger } from "../utils/logger.js";
 
 const IN_FLIGHT_PACKAGES = new Set();
@@ -16,14 +34,19 @@ const DUE_TOLERANCE_MS = 15_000;
 let cycleRunning = false;
 let intervalHandle = null;
 let initialTimeoutHandle = null;
+let lastImapPollMs = 0;
+let lastMaintenanceMs = 0;
 
 /**
- * Retourne l'intervalle de vérification (en minutes) adapté au statut courant du colis :
- * accéléré le jour de livraison (out_for_delivery), normal le reste du temps.
+ * Retourne l'intervalle de vérification (en minutes) adapté au statut courant du colis
+ * et à l'horaire (jour J livraison / normal / nuit).
  */
-export function getPackageCheckIntervalMinutes(pkg, cfg = config) {
+export function getPackageCheckIntervalMinutes(pkg, cfg = config, now = new Date()) {
   if (pkg?.last_category === "out_for_delivery") {
     return Math.max(2, Number(cfg.deliveryCheckIntervalMinutes || 4));
+  }
+  if (cfg.quietHours && isInQuietHours(cfg.quietHours, now, cfg.timezone)) {
+    return Math.max(10, Number(cfg.nightCheckIntervalMinutes || 30));
   }
   return Math.max(2, Number(cfg.checkIntervalMinutes || 10));
 }
@@ -39,8 +62,17 @@ export function isPackageDueForCheck(pkg, nowMs = Date.now(), cfg = config) {
   const lastCheckMs = new Date(normalized).getTime();
   if (Number.isNaN(lastCheckMs)) return true;
 
-  const intervalMs = getPackageCheckIntervalMinutes(pkg, cfg) * 60_000;
+  const intervalMs = getPackageCheckIntervalMinutes(pkg, cfg, new Date(nowMs)) * 60_000;
   return nowMs - lastCheckMs >= intervalMs - DUE_TOLERANCE_MS;
+}
+
+function parseSqlOrIsoMs(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  const iso = s.includes("T") ? s : s.replace(" ", "T");
+  const normalized = /[zZ]|[+-]\d{2}:\d{2}$/.test(iso) ? iso : `${iso}Z`;
+  const ms = new Date(normalized).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 /**
@@ -67,7 +99,23 @@ export function updateBotPresence(client) {
  */
 export async function notifyUserUpdate(client, pkg, trackingData, changes) {
   try {
-    const cardBuffer = await buildCardSafe(trackingData, pkg.name);
+    // Respect des heures silencieuses la nuit (on diffère les scans nocturnes de tri jusqu'au matin)
+    const inQuiet = Boolean(
+      config.quietHours && isInQuietHours(config.quietHours, new Date(), config.timezone)
+    );
+    const bypassQuiet = Boolean(changes?.justDelivered || changes?.enteredOutForDelivery);
+    if (inQuiet && !bypassQuiet) {
+      const summary =
+        changes?.pushHeadline ||
+        `📦 **${pkg.name || pkg.tracking_id}** — ${trackingData.status}`;
+      queueDeferredNotification(pkg.user_id, pkg.id, summary);
+      logger.info("NOTIFY", `Notification différée (heures silencieuses) pour #${pkg.id}`);
+      return true;
+    }
+
+    const cardBuffer = await buildCardSafe(trackingData, pkg.name, {
+      pickupCode: pkg.pickup_code,
+    });
     const payload = buildPackageMessage(pkg, trackingData, {
       mode: "update",
       changes,
@@ -97,6 +145,7 @@ export async function notifyUserUpdate(client, pkg, trackingData, changes) {
               "NOTIFY",
               `Message live édité pour #${pkg.id} (${pkg.tracking_id}) — ${changes.summaryLines.length} changement(s)`
             );
+            await dispatchExternalAlerts({ pkg, trackingData, changes, eventKind: "update" }).catch(() => {});
             return true;
           }
         }
@@ -113,6 +162,26 @@ export async function notifyUserUpdate(client, pkg, trackingData, changes) {
       savePackageLiveMessage(pkg.id, sent.channelId, sent.id);
     }
 
+    // Duplication optionnelle dans un salon Discord partagé (ex: #colis familial ou #homelab)
+    if (config.discordChannelId) {
+      try {
+        const ch = await client.channels.fetch(config.discordChannelId);
+        if (ch?.isTextBased?.()) {
+          const mirrorCard = await buildCardSafe(trackingData, pkg.name, { pickupCode: null });
+          const mirrorPayload = buildPackageMessage(
+            { ...pkg, pickup_code: null },
+            trackingData,
+            { mode: "update", changes, cardBuffer: mirrorCard }
+          );
+          await ch.send(mirrorPayload);
+        }
+      } catch (chErr) {
+        logger.warn("NOTIFY", `Impossible de poster dans le salon DISCORD_CHANNEL_ID: ${chErr.message}`);
+      }
+    }
+
+    await dispatchExternalAlerts({ pkg, trackingData, changes, eventKind: "update" }).catch(() => {});
+
     logger.info(
       "NOTIFY",
       `MP envoyé à ${pkg.user_id} pour #${pkg.id} (${pkg.tracking_id}) — ${changes.summaryLines.length} changement(s)`
@@ -122,6 +191,164 @@ export async function notifyUserUpdate(client, pkg, trackingData, changes) {
     logger.error("NOTIFY", `Impossible d'envoyer le MP à ${pkg.user_id} pour #${pkg.id}`, err);
     return false;
   }
+}
+
+/**
+ * Envoie les notifications qui ont été mises en attente pendant les heures silencieuses.
+ */
+async function flushDeferredNotifications(client) {
+  if (config.quietHours && isInQuietHours(config.quietHours, new Date(), config.timezone)) {
+    return;
+  }
+  const queued = consumeDeferredNotifications();
+  if (queued.length === 0) return;
+
+  const byUser = new Map();
+  for (const row of queued) {
+    if (!byUser.has(row.user_id)) byUser.set(row.user_id, []);
+    byUser.get(row.user_id).push(row);
+  }
+
+  for (const [userId, items] of byUser.entries()) {
+    try {
+      const user = await client.users.fetch(userId);
+      if (!user) continue;
+      const embed = new EmbedBuilder()
+        .setColor(0x5865f2)
+        .setTitle(`🌙 Résumé de la nuit (${items.length} mouvement(s))`)
+        .setDescription(items.map((it) => `• ${it.summary}`).join("\n").slice(0, 3900))
+        .setTimestamp();
+      await user.send({
+        content: `🌅 **Fin des heures silencieuses** — ${items.length} mise(s) à jour reçue(s) cette nuit :`,
+        embeds: [embed],
+      });
+    } catch (err) {
+      logger.warn("NOTIFY", `Échec envoi résumé nocturne à ${userId}: ${err.message}`);
+    }
+  }
+}
+
+/**
+ * Envoie le briefing matinal quotidien (une seule fois par jour à l'heure configurée).
+ */
+async function maybeSendMorningBriefs(client, activePackages) {
+  if (config.morningBriefHour < 0 || activePackages.length === 0) return;
+  const { dateKey, hour } = getLocalTimeParts(new Date(), config.timezone);
+  if (hour < config.morningBriefHour) return;
+
+  const lastSent = getBotState("last_morning_brief_date");
+  if (lastSent === dateKey) return;
+  // Éviter d'envoyer le briefing du matin si le bot démarre tard le soir (> heure + 3h)
+  if (hour > config.morningBriefHour + 3) {
+    setBotState("last_morning_brief_date", dateKey);
+    return;
+  }
+
+  setBotState("last_morning_brief_date", dateKey);
+  const byUser = new Map();
+  for (const pkg of activePackages) {
+    if (!byUser.has(pkg.user_id)) byUser.set(pkg.user_id, []);
+    byUser.get(pkg.user_id).push(pkg);
+  }
+
+  for (const [userId, pkgs] of byUser.entries()) {
+    try {
+      const user = await client.users.fetch(userId);
+      if (!user) continue;
+      await user.send(buildMorningBriefMessage(pkgs));
+      logger.info("BRIEF", `Briefing matinal envoyé à ${userId} (${pkgs.length} colis actif(s))`);
+    } catch (err) {
+      logger.warn("BRIEF", `Impossible d'envoyer le briefing matinal à ${userId}: ${err.message}`);
+    }
+  }
+}
+
+/**
+ * Vérifie les rappels de retrait en point relais (J+3 / J+6) et les colis bloqués sans mouvement.
+ */
+async function runPeriodicMaintenanceAlerts(client, activePackages, nowMs = Date.now()) {
+  if (nowMs - lastMaintenanceMs < 30 * 60_000) return;
+  if (config.quietHours && isInQuietHours(config.quietHours, new Date(nowMs), config.timezone)) return;
+  lastMaintenanceMs = nowMs;
+
+  const reminderThresholds = config.pickupReminderDays || [];
+  const staleDays = config.stalePackageDays || 0;
+
+  for (const pkg of activePackages) {
+    // 1. Rappels point relais (J+3 / J+6)
+    if (pkg.last_category === "pickup_ready" && reminderThresholds.length > 0) {
+      const readyMs = parseSqlOrIsoMs(pkg.pickup_ready_at || pkg.last_event_at || pkg.updated_at);
+      if (readyMs) {
+        const daysWaiting = Math.floor((nowMs - readyMs) / 86_400_000);
+        let sentList = [];
+        try {
+          sentList = pkg.pickup_reminders_sent ? JSON.parse(pkg.pickup_reminders_sent) : [];
+        } catch {
+          sentList = [];
+        }
+        const dueThreshold = reminderThresholds
+          .filter((d) => daysWaiting >= d && !sentList.includes(d))
+          .pop();
+        if (dueThreshold) {
+          try {
+            const user = await client.users.fetch(pkg.user_id);
+            if (user) {
+              await user.send(buildPickupReminderMessage(pkg, daysWaiting));
+              markPickupReminderSent(pkg.id, dueThreshold);
+              await dispatchExternalAlerts({
+                pkg,
+                eventKind: "pickup_reminder",
+                extraText: `Colis disponible en point relais depuis ${daysWaiting} jours (J+${dueThreshold}).`,
+              }).catch(() => {});
+              logger.info("REMINDER", `Rappel retrait J+${dueThreshold} envoyé pour #${pkg.id}`);
+            }
+          } catch (err) {
+            logger.warn("REMINDER", `Échec rappel retrait #${pkg.id}: ${err.message}`);
+          }
+        }
+      }
+    }
+
+    // 2. Alerte colis bloqué (sans mouvement depuis X jours)
+    if (
+      staleDays > 0 &&
+      !pkg.stale_alerted_at &&
+      pkg.last_category &&
+      !["pending", "pickup_ready", "delivered"].includes(pkg.last_category)
+    ) {
+      const refMs = parseSqlOrIsoMs(pkg.last_event_at || pkg.created_at);
+      if (refMs) {
+        const daysWithoutMove = Math.floor((nowMs - refMs) / 86_400_000);
+        if (daysWithoutMove >= staleDays) {
+          try {
+            const user = await client.users.fetch(pkg.user_id);
+            if (user) {
+              await user.send(buildStalePackageMessage(pkg, daysWithoutMove));
+              markStaleAlerted(pkg.id);
+              await dispatchExternalAlerts({
+                pkg,
+                eventKind: "stale",
+                extraText: `Aucun nouveau scan depuis ${daysWithoutMove} jours.`,
+              }).catch(() => {});
+              logger.info("STALE", `Alerte colis bloqué (${daysWithoutMove}j) envoyée pour #${pkg.id}`);
+            }
+          } catch (err) {
+            logger.warn("STALE", `Échec alerte bloqué #${pkg.id}: ${err.message}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+export async function triggerImapSync(client) {
+  return pollImapForPackages(client, {
+    cfg: config,
+    registerFn: registerPackageForUser,
+    registerPendingFn: registerPendingPackage,
+    buildMsgFn: buildPackageMessage,
+    buildCardFn: buildCardSafe,
+  });
 }
 
 async function notifyPersistentError(client, pkg, errMessage) {
@@ -187,6 +414,17 @@ export async function runCheckCycle(client, { forceAll = false } = {}) {
   cycleRunning = true;
 
   try {
+    const nowMs = Date.now();
+
+    // 1. Vider les notifications nocturnes différées dès la fin des heures silencieuses
+    await flushDeferredNotifications(client);
+
+    // 2. Synchronisation IMAP (Gmail / Outlook / etc.) si activée
+    if (config.imap.enabled && (forceAll || nowMs - lastImapPollMs >= config.imap.checkIntervalMinutes * 60_000)) {
+      lastImapPollMs = nowMs;
+      await triggerImapSync(client).catch((err) => logger.warn("IMAP", `Erreur cycle IMAP: ${err.message}`));
+    }
+
     const packages = getAllActivePackages();
     updateBotPresence(client);
 
@@ -195,7 +433,10 @@ export async function runCheckCycle(client, { forceAll = false } = {}) {
       return;
     }
 
-    const nowMs = Date.now();
+    // 3. Briefing matinal + rappels relais J+3/J+6 + alerte colis bloqué
+    await maybeSendMorningBriefs(client, packages);
+    await runPeriodicMaintenanceAlerts(client, packages, nowMs);
+
     const duePackages = forceAll
       ? packages
       : packages.filter((pkg) => isPackageDueForCheck(pkg, nowMs));
@@ -217,6 +458,7 @@ export async function runCheckCycle(client, { forceAll = false } = {}) {
     }
 
     logger.info("SCHEDULER", "Cycle de vérification terminé.");
+    syncHomeAssistantSensor().catch(() => {});
   } finally {
     cycleRunning = false;
   }
@@ -224,9 +466,14 @@ export async function runCheckCycle(client, { forceAll = false } = {}) {
 
 export function startScheduler(client) {
   stopScheduler();
+  const extras = [];
+  if (config.quietHours) extras.push(`nuit ${config.quietHours.raw} (${config.nightCheckIntervalMinutes} min)`);
+  if (config.morningBriefHour >= 0) extras.push(`briefing ${String(config.morningBriefHour).padStart(2, "0")}h`);
+  if (config.imap.enabled) extras.push(`IMAP ${config.imap.host}`);
+  if (config.editLiveMessage) extras.push("édition live");
   logger.info(
     "SCHEDULER",
-    `Planificateur démarré (normal : ${config.checkIntervalMinutes} min · jour de livraison : ${config.deliveryCheckIntervalMinutes} min${config.editLiveMessage ? " · édition live activée" : ""})`
+    `Planificateur démarré (normal : ${config.checkIntervalMinutes} min · jour J : ${config.deliveryCheckIntervalMinutes} min${extras.length ? ` · ${extras.join(" · ")}` : ""})`
   );
 
   updateBotPresence(client);

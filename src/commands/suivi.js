@@ -1,10 +1,11 @@
 import {
   ApplicationIntegrationType,
+  AttachmentBuilder,
   InteractionContextType,
   MessageFlags,
   SlashCommandBuilder,
 } from "discord.js";
-import { getCarrierMeta } from "../config.js";
+import { config, getCarrierMeta } from "../config.js";
 import {
   findUserPackageByQuery,
   getActivePackagesByUser,
@@ -12,11 +13,13 @@ import {
   getUserDefaultPostalCode,
   renamePackage,
   savePackageLiveMessage,
+  setPackagePickupCode,
   setUserDefaultPostalCode,
 } from "../database.js";
 import { detectAndTrack } from "../trackers/index.js";
 import {
   buildHelpEmbed,
+  buildMorningBriefMessage,
   buildNotFoundMessage,
   buildPackageListMessage,
   buildPackageMessage,
@@ -29,8 +32,12 @@ import {
 } from "../services/packageService.js";
 import {
   checkSinglePackageAndNotify,
+  triggerImapSync,
   updateBotPresence,
 } from "../services/scheduler.js";
+import { buildPackagesCsv, buildStatsEmbed, computeUserStats } from "../services/statsService.js";
+import { buildHealthEmbed } from "../services/healthServer.js";
+import { testExternalChannels } from "../services/notifications.js";
 
 const CARRIER_CHOICES = [
   { name: "Chronopost", value: "chronopost" },
@@ -166,6 +173,53 @@ export const data = new SlashCommandBuilder()
       .addStringOption((opt) =>
         opt.setName("colis").setDescription("ID (#1), numéro de suivi ou nom").setRequired(true)
       )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("code")
+      .setDescription("Enregistrer ou effacer le code de retrait / Chrono Pass d'un colis")
+      .addStringOption((opt) =>
+        opt.setName("colis").setDescription("ID (#1), numéro de suivi ou nom").setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("valeur")
+          .setDescription("Code retrait / Chrono Pass / PIN (laisser vide pour effacer)")
+          .setRequired(false)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub.setName("stats").setDescription("Voir tes statistiques et délais moyens par transporteur")
+  )
+  .addSubcommand((sub) =>
+    sub.setName("sante").setDescription("État de santé du bot, canaux actifs, IMAP et SQLite")
+  )
+  .addSubcommand((sub) =>
+    sub.setName("emails").setDescription("Forcer une synchronisation immédiate des e-mails IMAP")
+  )
+  .addSubcommand((sub) =>
+    sub.setName("briefing").setDescription("Afficher le récapitulatif synthétique de tous tes colis actifs")
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("tester")
+      .setDescription("Tester tes canaux externes (Webhook, Home Assistant, SMS Free, ntfy)")
+      .addStringOption((opt) =>
+        opt
+          .setName("canal")
+          .setDescription("Canal à tester (défaut : tous)")
+          .setRequired(false)
+          .addChoices(
+            { name: "Tous les canaux configurés", value: "all" },
+            { name: "Webhook (n8n / Discord / Homelab)", value: "webhook" },
+            { name: "Home Assistant", value: "homeassistant" },
+            { name: "SMS Free Mobile", value: "sms" },
+            { name: "ntfy.sh", value: "ntfy" }
+          )
+      )
+  )
+  .addSubcommand((sub) =>
+    sub.setName("exporter").setDescription("Télécharger l'historique de tes colis en CSV (compatible Excel FR)")
   )
   .addSubcommand((sub) =>
     sub.setName("archives").setDescription("Voir tes colis déjà livrés ou archivés")
@@ -351,6 +405,102 @@ export async function execute(interaction) {
       updateBotPresence(interaction.client);
       await interaction.reply({
         content: `🗑️ Suivi arrêté pour **${pkg.name || pkg.tracking_id}** (\`#${pkg.id}\`).`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    case "code": {
+      const query = interaction.options.getString("colis", true);
+      const valeur = interaction.options.getString("valeur")?.trim() || null;
+      const pkg = findUserPackageByQuery(userId, query);
+      if (!pkg) {
+        await interaction.reply({
+          content: `❌ Aucun colis trouvé pour \`${query}\`.`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const updated = setPackagePickupCode(pkg.id, valeur);
+      await interaction.reply({
+        content: updated.pickup_code
+          ? `🔑 Code de retrait enregistré pour **${updated.name || updated.tracking_id}** (\`#${updated.id}\`) : \`${updated.pickup_code}\`.`
+          : `🔑 Code de retrait effacé pour **${updated.name || updated.tracking_id}** (\`#${updated.id}\`).`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    case "stats": {
+      const stats = computeUserStats(userId);
+      await interaction.reply({ embeds: [buildStatsEmbed(stats)] });
+      return;
+    }
+
+    case "sante": {
+      await interaction.reply({ embeds: [buildHealthEmbed(interaction.client)], flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    case "emails": {
+      if (!config.imap.enabled) {
+        await interaction.reply({
+          content:
+            "📧 L'import automatique par e-mail (IMAP) n'est pas configuré (`IMAP_USER` + `IMAP_PASS` dans `.env`).",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const res = await triggerImapSync(interaction.client);
+      if (!res.ok) {
+        await interaction.editReply(`⚠️ Erreur IMAP : ${res.error || res.reason}`);
+        return;
+      }
+      const s = res.stats;
+      await interaction.editReply(
+        `✅ Sync IMAP (${config.imap.host} · \`${config.imap.mailbox}\`) : **${s.checked}** e-mail(s) analysé(s) · **${s.added}** colis ajouté(s) · **${s.codesUpdated}** code(s) retrait mis à jour.`
+      );
+      return;
+    }
+
+    case "briefing": {
+      const packages = getActivePackagesByUser(userId);
+      if (packages.length === 0) {
+        await interaction.reply({ content: "📭 Aucun colis actif pour le briefing.", flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await interaction.reply(buildMorningBriefMessage(packages));
+      return;
+    }
+
+    case "tester": {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const canal = interaction.options.getString("canal") || "all";
+      const results = await testExternalChannels(canal);
+      const lines = [];
+      const fmt = (label, res) => {
+        if (!res) return;
+        if (res.skipped) lines.push(`⚪ **${label}** : non configuré (${res.reason})`);
+        else if (res.ok) lines.push(`✅ **${label}** : OK${res.latencyMs ? ` (${res.latencyMs} ms)` : ""}`);
+        else lines.push(`❌ **${label}** : échec (${res.error || res.results?.find((r) => !r.ok)?.error || "erreur"})`);
+      };
+      fmt("Webhook", results.webhook);
+      fmt("Home Assistant", results.homeAssistant);
+      fmt("SMS Free Mobile", results.sms);
+      fmt("ntfy.sh", results.ntfy);
+      await interaction.editReply(`🧪 **Test des canaux externes**\n${lines.join("\n")}`);
+      return;
+    }
+
+    case "exporter": {
+      const csvBuf = buildPackagesCsv(userId);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const file = new AttachmentBuilder(csvBuf, { name: `colis-export-${dateStr}.csv` });
+      await interaction.reply({
+        content: "📄 Voici l'export CSV (UTF-8 Excel FR) de tous tes colis suivis et archivés :",
+        files: [file],
         flags: MessageFlags.Ephemeral,
       });
       return;

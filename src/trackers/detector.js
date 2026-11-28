@@ -213,6 +213,10 @@ const IGNORED_DM_KEYWORDS = new Set([
   "renommer", "rename", "nom", "name",
   "transporteur", "carrier", "changer", "modifier", "fix",
   "cp", "codepostal", "postal",
+  "code", "pin", "chronopass", "retrait",
+  "stats", "statistiques", "sante", "santé", "health",
+  "emails", "email", "mail", "mails", "imap", "brief", "briefing",
+  "tester", "test", "export", "exporter", "csv",
   "ping", "status", "statut", "info", "infos",
   "bonjour", "salut", "coucou", "hello", "hey", "merci", "ok", "oui", "non",
 ]);

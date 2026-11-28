@@ -12,6 +12,7 @@ import {
 import {
   buildCarrierLiveMapUrl,
   buildCarrierTrackingUrl,
+  buildGoogleMapsDirectionsUrl,
   config,
   getCarrierMeta,
 } from "../config.js";
@@ -139,6 +140,14 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
     });
   }
 
+  if (pkg?.pickup_code) {
+    embed.addFields({
+      name: "🔑 Code de retrait / Chrono Pass",
+      value: `\`${pkg.pickup_code}\``,
+      inline: true,
+    });
+  }
+
   // Encart dédié le jour J (en cours de livraison)
   if (isOutForDelivery) {
     const deliveryLines = [];
@@ -242,6 +251,10 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
         .setStyle(ButtonStyle.Secondary)
     );
 
+    const mapsUrl = trackingData.pickupPoint
+      ? buildGoogleMapsDirectionsUrl(trackingData.pickupPoint)
+      : null;
+
     const row2Buttons = [
       new ButtonBuilder()
         .setLabel(liveMapUrl ? "Localiser le camion" : "Suivi en ligne")
@@ -250,7 +263,27 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
         .setURL(liveMapUrl || trackingUrl),
     ];
 
-    if (trackingData.carrier === "colisprive") {
+    if (mapsUrl) {
+      row2Buttons.push(
+        new ButtonBuilder()
+          .setLabel("Itinéraire")
+          .setEmoji("🧭")
+          .setStyle(ButtonStyle.Link)
+          .setURL(mapsUrl)
+      );
+    }
+
+    if (!isArchived) {
+      row2Buttons.push(
+        new ButtonBuilder()
+          .setCustomId(`pkg_code:${pkg.id}`)
+          .setLabel(pkg.pickup_code ? `Code : ${truncate(pkg.pickup_code, 14)}` : "Code retrait")
+          .setEmoji("🔑")
+          .setStyle(ButtonStyle.Secondary)
+      );
+    }
+
+    if (trackingData.carrier === "colisprive" && row2Buttons.length < 4) {
       row2Buttons.push(
         new ButtonBuilder()
           .setCustomId(`pkg_postal:${pkg.id}`)
@@ -269,15 +302,69 @@ export function buildPackageMessage(pkg, trackingData, { mode = "view", changes 
     );
 
     components.push(row1, new ActionRowBuilder().addComponents(...row2Buttons));
+
+    // Rangée 3 contextuelle : bouton "Colis récupéré" (point relais) + bouton "Colis associé" (Chronopost / Cainiao)
+    const row3Buttons = [];
+    if (!isArchived && trackingData.category === "pickup_ready" && !trackingData.isFinal) {
+      row3Buttons.push(
+        new ButtonBuilder()
+          .setCustomId(`pkg_collected:${pkg.id}`)
+          .setLabel("Colis récupéré")
+          .setEmoji("✅")
+          .setStyle(ButtonStyle.Success)
+      );
+    }
+
+    const rawCompanion = trackingData.meta?.companionParcel || trackingData.meta?.realMailNo || null;
+    const companionId = rawCompanion ? String(rawCompanion).trim().toUpperCase() : null;
+    if (
+      companionId &&
+      companionId !== String(trackingData.trackingId).toUpperCase() &&
+      /^[A-Z0-9]{8,34}$/.test(companionId)
+    ) {
+      row3Buttons.push(
+        new ButtonBuilder()
+          .setCustomId(`pkg_add_companion:${companionId}`.slice(0, 100))
+          .setLabel(`Suivre ${truncate(companionId, 20)}`)
+          .setEmoji("➕")
+          .setStyle(ButtonStyle.Secondary)
+      );
+    }
+
+    if (trackingData.carrier === "colisprive" && row2Buttons.length >= 5 && !row2Buttons.some((b) => b.data.custom_id?.startsWith("pkg_postal:"))) {
+      row3Buttons.push(
+        new ButtonBuilder()
+          .setCustomId(`pkg_postal:${pkg.id}`)
+          .setLabel(pkg.postal_code ? `CP : ${pkg.postal_code}` : "Code postal")
+          .setEmoji("📮")
+          .setStyle(ButtonStyle.Secondary)
+      );
+    }
+
+    if (row3Buttons.length > 0) {
+      components.push(new ActionRowBuilder().addComponents(...row3Buttons.slice(0, 5)));
+    }
   } else {
-    const row = new ActionRowBuilder().addComponents(
+    const mapsUrl = trackingData.pickupPoint
+      ? buildGoogleMapsDirectionsUrl(trackingData.pickupPoint)
+      : null;
+    const btns = [
       new ButtonBuilder()
         .setLabel(liveMapUrl ? "Localiser le camion" : "Suivi en ligne")
         .setEmoji(liveMapUrl ? "📍" : "🔗")
         .setStyle(ButtonStyle.Link)
-        .setURL(liveMapUrl || trackingUrl)
-    );
-    components.push(row);
+        .setURL(liveMapUrl || trackingUrl),
+    ];
+    if (mapsUrl) {
+      btns.push(
+        new ButtonBuilder()
+          .setLabel("Itinéraire")
+          .setEmoji("🧭")
+          .setStyle(ButtonStyle.Link)
+          .setURL(mapsUrl)
+      );
+    }
+    components.push(new ActionRowBuilder().addComponents(...btns));
   }
 
   // En-tête texte (très utile pour l'aperçu notification mobile)
@@ -602,6 +689,207 @@ export function buildRenameModal(pkg) {
   return modal;
 }
 
+export function buildPickupCodeModal(pkg) {
+  const modal = new ModalBuilder()
+    .setCustomId(`pkg_code_modal:${pkg.id}`)
+    .setTitle(`Code retrait — Colis #${pkg.id}`);
+
+  const input = new TextInputBuilder()
+    .setCustomId("pickup_code_input")
+    .setLabel("Code retrait / Chrono Pass (vide = effacer)")
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(60)
+    .setPlaceholder("Ex : 4829 ou A1B2C3");
+
+  if (pkg.pickup_code) {
+    input.setValue(pkg.pickup_code);
+  }
+
+  modal.addComponents(new ActionRowBuilder().addComponents(input));
+  return modal;
+}
+
+/**
+ * Construit le briefing matinal quotidien synthétique (8h par défaut).
+ */
+export function buildMorningBriefMessage(packages) {
+  const outForDelivery = packages.filter((p) => p.last_category === "out_for_delivery");
+  const pickupReady = packages.filter((p) => p.last_category === "pickup_ready");
+  const exceptions = packages.filter((p) => p.last_category === "exception");
+  const others = packages.filter(
+    (p) => !["out_for_delivery", "pickup_ready", "exception"].includes(p.last_category)
+  );
+
+  const fmtLine = (p) => {
+    const meta = getCarrierMeta(p.carrier, p.carrier_label);
+    const title = p.name ? `**${p.name}** (\`${p.tracking_id}\`)` : `\`${p.tracking_id}\``;
+    const codePart = p.pickup_code ? ` · 🔑 \`${p.pickup_code}\`` : "";
+    return `${meta.emoji} **#${p.id}** ${title}${codePart}\n　↳ *${truncate(p.last_status || "En attente", 95)}*`;
+  };
+
+  const embed = new EmbedBuilder()
+    .setColor(outForDelivery.length > 0 ? 0x38bdf8 : pickupReady.length > 0 ? 0xa855f7 : 0x5865f2)
+    .setTitle(`☀️ Briefing colis du matin — ${packages.length} suivi(s) actif(s)`)
+    .setTimestamp();
+
+  if (outForDelivery.length > 0) {
+    embed.addFields({
+      name: `🚚 En livraison aujourd'hui (${outForDelivery.length})`,
+      value: truncate(outForDelivery.map(fmtLine).join("\n"), 1020),
+      inline: false,
+    });
+  }
+  if (pickupReady.length > 0) {
+    embed.addFields({
+      name: `🏪 À récupérer en point relais (${pickupReady.length})`,
+      value: truncate(
+        pickupReady
+          .map((p) => {
+            const loc = p.last_pickup_point ? `\n　📍 *${truncate(p.last_pickup_point, 80)}*` : "";
+            return `${fmtLine(p)}${loc}`;
+          })
+          .join("\n"),
+        1020
+      ),
+      inline: false,
+    });
+  }
+  if (exceptions.length > 0) {
+    embed.addFields({
+      name: `⚠️ Alertes / Incidents (${exceptions.length})`,
+      value: truncate(exceptions.map(fmtLine).join("\n"), 1020),
+      inline: false,
+    });
+  }
+  if (others.length > 0) {
+    embed.addFields({
+      name: `📦 En acheminement / attente (${others.length})`,
+      value: truncate(others.slice(0, 8).map(fmtLine).join("\n"), 1020),
+      inline: false,
+    });
+  }
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("pkg_refresh_all")
+      .setLabel("Tout actualiser maintenant")
+      .setEmoji("🔄")
+      .setStyle(ButtonStyle.Primary)
+  );
+
+  return {
+    content: `☀️ **Bonjour !** Voici le point sur tes **${packages.length}** colis en cours :`,
+    embeds: [embed],
+    components: [row],
+  };
+}
+
+/**
+ * Construit un rappel de retrait en point relais / consigne (J+3, J+6...).
+ */
+export function buildPickupReminderMessage(pkg, daysWaiting) {
+  const carrierMeta = getCarrierMeta(pkg.carrier, pkg.carrier_label);
+  const trackingUrl = buildCarrierTrackingUrl(pkg.carrier, pkg.tracking_id, pkg.tracking_url);
+  const mapsUrl = pkg.last_pickup_point ? buildGoogleMapsDirectionsUrl(pkg.last_pickup_point) : null;
+
+  const lines = [
+    `Ton colis **${pkg.name || pkg.tracking_id}** (\`#${pkg.id}\`) t'attend depuis **${daysWaiting} jours** !`,
+    "Pense à le récupérer avant la fin du délai de garde (généralement 7 à 14 jours selon le relais).",
+  ];
+  if (pkg.last_pickup_point) {
+    lines.push(`\n📍 **Lieu :** ${pkg.last_pickup_point}`);
+  }
+  if (pkg.pickup_code) {
+    lines.push(`🔑 **Code de retrait :** \`${pkg.pickup_code}\``);
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(0xa855f7)
+    .setAuthor({ name: `${carrierMeta.emoji} ${carrierMeta.name}` })
+    .setTitle(`⏰ Rappel retrait (J+${daysWaiting}) — ${pkg.name || pkg.tracking_id}`)
+    .setURL(trackingUrl)
+    .setDescription(lines.join("\n"))
+    .setTimestamp();
+
+  const buttons = [
+    new ButtonBuilder()
+      .setCustomId(`pkg_collected:${pkg.id}`)
+      .setLabel("Colis récupéré")
+      .setEmoji("✅")
+      .setStyle(ButtonStyle.Success),
+  ];
+  if (mapsUrl) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel("Itinéraire")
+        .setEmoji("🧭")
+        .setStyle(ButtonStyle.Link)
+        .setURL(mapsUrl)
+    );
+  }
+  buttons.push(
+    new ButtonBuilder()
+      .setLabel("Suivi en ligne")
+      .setEmoji("🔗")
+      .setStyle(ButtonStyle.Link)
+      .setURL(trackingUrl)
+  );
+
+  return {
+    content: `⏰ **Rappel point relais (J+${daysWaiting})** : **${pkg.name || pkg.tracking_id}** t'attend !`,
+    embeds: [embed],
+    components: [new ActionRowBuilder().addComponents(...buttons)],
+  };
+}
+
+/**
+ * Construit une alerte lorsque le colis n'a eu aucun mouvement depuis plusieurs jours.
+ */
+export function buildStalePackageMessage(pkg, daysWithoutMove) {
+  const carrierMeta = getCarrierMeta(pkg.carrier, pkg.carrier_label);
+  const trackingUrl = buildCarrierTrackingUrl(pkg.carrier, pkg.tracking_id, pkg.tracking_url);
+
+  const embed = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setAuthor({ name: `${carrierMeta.emoji} ${carrierMeta.name}` })
+    .setTitle(`⏳ Aucun mouvement depuis ${daysWithoutMove} jours — ${pkg.name || pkg.tracking_id}`)
+    .setURL(trackingUrl)
+    .setDescription(
+      [
+        `Le colis \`${pkg.tracking_id}\` (**#${pkg.id}**) n'a enregistré aucune nouvelle étape depuis **${daysWithoutMove} jours**.`,
+        `Dernier statut : *${pkg.last_status || "Inconnu"}*`,
+        "",
+        "💡 Il peut être utile de vérifier le suivi officiel ou de contacter le vendeur / transporteur.",
+      ].join("\n")
+    )
+    .setTimestamp();
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`pkg_refresh:${pkg.id}`)
+      .setLabel("Vérifier maintenant")
+      .setEmoji("🔄")
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setLabel("Suivi en ligne")
+      .setEmoji("🔗")
+      .setStyle(ButtonStyle.Link)
+      .setURL(trackingUrl),
+    new ButtonBuilder()
+      .setCustomId(`pkg_delete:${pkg.id}`)
+      .setLabel("Arrêter le suivi")
+      .setEmoji("🗑️")
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  return {
+    content: `⏳ **Colis sans mouvement (${daysWithoutMove}j)** : **${pkg.name || pkg.tracking_id}**`,
+    embeds: [embed],
+    components: [row],
+  };
+}
+
 export function buildHelpEmbed() {
   const extraApis = [];
   if (config.apis.dhlApiKey) extraApis.push("DHL");
@@ -630,9 +918,11 @@ export function buildHelpEmbed() {
           "• `liste` — Voir tous tes colis actifs",
           "• `refresh` — Vérifier tous tes colis tout de suite",
           "• `archives` — Voir tes colis livrés / archivés",
+          "• `code #1 4829` — Enregistrer un code retrait / Chrono Pass",
           "• `cp 75001` — Enregistrer ton code postal par défaut (pour Colis Privé)",
           "• `transporteur #3 chronopost` — Corriger le transporteur d'un colis",
           "• `renommer #1 Mon colis` · `stop #1` — Renommer ou arrêter",
+          "• `stats` · `sante` · `emails` · `tester` · `export` — Stats, santé, IMAP, tests & CSV",
           "• `/suivi ...` — Commandes slash disponibles partout",
         ].join("\n"),
       },

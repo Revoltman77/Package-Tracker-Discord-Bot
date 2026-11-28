@@ -45,6 +45,7 @@ export function parseChronopostEventsFromXml(xml) {
   let rescheduledDate = null;
   let deliverySlot = null;
   let coldChain = null;
+  let senderName = null;
 
   for (let i = 0; i < eventBlocks.length; i++) {
     const block = eventBlocks[i][1];
@@ -54,6 +55,15 @@ export function parseChronopostEventsFromXml(xml) {
     const officeLabel = getTagValue(block, "officeLabel");
     const zipCode = getTagValue(block, "zipCode");
     const highPriority = getTagValue(block, "highPriority") === "true";
+
+    if (
+      !senderName &&
+      (code.toUpperCase() === "DC" || /pr[ée]paration chez l'exp[ée]diteur/i.test(label)) &&
+      officeLabel &&
+      !/chronopost|agence|hub|plateforme|centre|tri/i.test(officeLabel)
+    ) {
+      senderName = officeLabel;
+    }
 
     // Extraire les paires infoCompList
     const details = [];
@@ -137,6 +147,7 @@ export function parseChronopostEventsFromXml(xml) {
       rescheduledDate,
       deliverySlot,
       coldChain,
+      senderName,
     },
   };
 }
